@@ -7,6 +7,66 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+### Security
+
+- Gateway (`tomoz-gateway`): verify AWS SigV4 request headers and
+  `Content-Length` before buffering any request body; add HTTP header read
+  timeouts (30 s) and per-frame body idle timeouts (30 s) against Slowloris;
+  enforce `max_object_bytes` when assembling multipart uploads; require
+  `x-amz-trailer-signature` in `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`.
+- WebAssembly (`tomoz-wasm`): fix allocation layout mismatch in
+  `tomoz_alloc`/`give`/`tomoz_free` by handing out exact `Box<[u8]>` buffers;
+  cap default WebAssembly decode budget to 128 M samples.
+- Archive (`tomoz-archive`): check all layout and metadata length arithmetic
+  for overflow on untrusted `.tmzd` headers and replace unchecked `split_at`
+  with fallible slicing; extend `archive_open` fuzz target to repair `.tmzd`
+  CRCs so mutations exercise header and instance-table validation.
+- Codec (`tomoz-codec`): make tile plane and row-context allocations fallible,
+  pre-reserve output buffers before spawning tile workers, and lower default
+  `DecodeOptions::max_samples` to 2³⁰.
+- CLI (`tomoz-cli`): guard `.npy` shape/header bounds and cap `.nii.gz`
+  decompression size against bombs; prevent silent path collisions when
+  packing multiple directories or unpacking archives with duplicate names.
+
+### Performance
+
+- Codec (`tomoz-codec`): skip feature quantisation and neural network
+  evaluation on candidate-flat background pixels (100 % bit-identical output),
+  and reuse stack buffers for tile CRC-32C and volume SHA-256 hashing.
+- Neural runtime (`tomoz-nn`): 4-sample batched AVX2 kernel with vectorised
+  widening/narrowing and zero per-call heap allocations; remove per-call heap
+  allocations in the WebAssembly SIMD kernel.
+- Archive (`tomoz-archive`): cap zstd compression level for already-compressed
+  (`Encapsulated`/`Deflated`) stored DICOM instances.
+
+### Fixed
+
+- Gateway (`tomoz-gateway`): add exponential backoff for failed compactions,
+  graceful shutdown waiting for in-flight compactions, single-flight
+  coalescing for concurrent archive/slab cache misses, concurrent SQLite WAL
+  reader pool, periodic reaping of abandoned multipart uploads, bucket deletion
+  check for pending uploads, delimiter pagination on final common prefixes,
+  attribute/namespace-tolerant S3 XML parsing with numeric entity decoding, and
+  index liveness check in `/_tomoz/health`.
+- DICOM (`tomoz-dicom`, `tomoz-archive`): support 64-bit `SV` and `UV` explicit
+  VRs; partition archive stacks by acquisition, echo, temporal position and
+  whether slice position is known so one unpositioned instance cannot disable
+  3-D coding for a whole series.
+- Python (`tomoz-python`): expose `decode_slices` and `max_samples`, and
+  validate 2-D/3-D model roles in `Models`.
+- Lab and docs: use actual 1-byte sample width for ≤ 8-bit images in throughput
+  summaries, omit bootstrap intervals for `n < 6`, select the best validation
+  checkpoint during training, clarify `QIN-BREAST` parametric MRI series and
+  include extended paper benchmarks in `docs/evaluation.md`.
+
+## [0.2.0] - 2026-10-02
+
+### Changed
+
+- Version bump and multi-registry release (`crates.io`, PyPI, npm
+  `@zeroxshot/tomoz`, GitHub Container Registry and release binaries) with
+  idempotent publishing and `CITATION.cff` metadata.
+
 ## [0.1.1] - 2026-10-02
 
 ### Changed

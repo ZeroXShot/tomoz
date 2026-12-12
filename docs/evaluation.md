@@ -45,11 +45,14 @@ Vendors in bold never appear in training. Samples are the stored values
   table reports the mean over volumes (each volume counts once, whatever its
   size), a 95 % bootstrap confidence interval (10,000 resamples of volumes)
   and on how many volumes Tomoz was smaller.
-- **Speed.** Raw megabytes (2 bytes per sample) per second of wall time, on
-  an Arm Neoverse-N1 server (4 cores, shared with other services, run at low
-  priority), one thread per codec unless stated. Tomoz uses the AArch64
-  dot-product kernel. Baselines see the samples shifted to start at zero, as
-  Tomoz does.
+- **Speed.** Raw megabytes (1 byte per sample for ≤ 8-bit images, 2 bytes
+  for 9–16-bit images) per second of wall time, on an Arm Neoverse-N1 server
+  (4 cores, shared with other services, run at low priority), one thread per
+  codec unless stated. (The archived `eval/tz1/summary.md` snapshot from v0.1
+  counted 8-bit CMMD mammograms at 2 bytes/sample; `evaluate.py` now uses
+  actual sample width.) Tomoz uses the AArch64 dot-product kernel. Baselines
+  see the samples shifted to start at zero, as Tomoz does; Tomoz additionally
+  applies histogram packing when fewer than 75 % of the shifted span is used.
 
 ## Results
 
@@ -70,14 +73,17 @@ confidence interval:
 
 ### 2-D images
 
+Small groups (`n < 6`) report mean saving and volume counts without bootstrap
+intervals:
+
 | Codec | CR (3) | DX (3) | MG (4) |
 |---|---|---|---|
 | **Tomoz** | 4.384 | 9.942 | 1.185 |
-| JPEG-XL e7 | 4.371 · −0.3 % [−0.9, 0.8] | 10.013 · 0.8 % [0.4, 1.5] | 1.183 · −0.2 % [−0.6, 0.2] |
-| JPEG-XL e3 | 4.455 · 1.5 % [−0.4, 5.4] | 9.894 · −0.4 % [−0.7, 0.2] | 1.189 · 0.4 % [0.0, 0.9] |
-| JPEG-LS | 4.569 · 4.0 % [2.7, 6.0] | 9.928 · −0.2 % [−0.6, 0.1] | 1.198 · 1.1 % [0.1, 1.8] |
-| JPEG 2000 | 4.532 · 3.2 % [1.2, 7.0] | 10.124 · 1.7 % [1.2, 2.2] | 1.199 · 1.2 % [0.6, 1.7] |
-| HTJ2K | 4.838 · 9.3 % [7.4, 12.6] | 10.421 · 4.7 % [4.0, 5.5] | 1.267 · 6.5 % [6.0, 7.0] |
+| JPEG-XL e7 | 4.371 · −0.3 % · 1/3 | 10.013 · 0.8 % · 3/3 | 1.183 · −0.2 % · 2/4 |
+| JPEG-XL e3 | 4.455 · 1.5 % · 1/3 | 9.894 · −0.4 % · 1/3 | 1.189 · 0.4 % · 3/4 |
+| JPEG-LS | 4.569 · 4.0 % · 3/3 | 9.928 · −0.2 % · 1/3 | 1.198 · 1.1 % · 3/4 |
+| JPEG 2000 | 4.532 · 3.2 % · 3/3 | 10.124 · 1.7 % · 3/3 | 1.199 · 1.2 % · 4/4 |
+| HTJ2K | 4.838 · 9.3 % · 3/3 | 10.421 · 4.7 % · 3/3 | 1.267 · 6.5 % · 4/4 |
 
 ### All 37 test series
 
@@ -105,11 +111,31 @@ confidence interval:
   JPEG-LS. The TZ1 2-D model is small and trained on few radiographs; this is
   the obvious place for a bigger model.
 - **MR is the most variable group** (CI from 0.0 % to 6.9 % against JPEG-XL
-  e7). Tomoz saves 6–11 % on the thin-slice breast and prostate series, and
-  loses on the two small 20-slice prostate series with 3.6 mm slices, whose
-  neighbouring slices share little (−6.2 % and −0.1 %); on the noisy
-  high-resolution Vestibular-Schwannoma-SEG series (6–7 bits per sample)
+  e7). Most of that gain comes from the three QIN-BREAST series (+5.9 % to
+  +11.2 %), which are 5.0-mm multi-*b*-value diffusion (`DWI_EPI_MPS_smartTX`)
+  and multi-flip-angle T1-map (`multi-flip_T1-map`) acquisitions whose slices
+  repeat the same anatomical planes (`slice_spacing = 0.0` mm), plus the
+  1.5-mm prostate series (+5.9 %). Across the six single-pass spatial 3-D MR
+  series, Tomoz averages +0.5 % against JPEG-XL e7: it loses on the two small
+  20-slice prostate series with 3.6 mm spacing (−6.2 % and −0.1 %), and on the
+  noisy high-resolution Vestibular-Schwannoma-SEG series (6–7 bits per sample)
   every codec is within 3 %.
+- **Extended benchmarks (3-D video baselines and external CT cohorts).** In the
+  accompanying paper's extended evaluation using the exact same shipped TZ1
+  models:
+  - **Lossless video baselines on the 27 TCIA volumes:** Tomoz is 22.2 %
+    [18.9, 25.7] smaller than FFV1, 18.8 % smaller than lossless x265 on all
+    15/15 volumes within x265's bit-depth range, and 4.5 % [2.5, 6.5] smaller
+    than JPEG-XL at effort 9.
+  - **CHAOS (20 thin-slice CT, 1–2 mm):** Tomoz achieves 4.158 bits/sample —
+    smaller on 20/20 series than JPEG-XL e7 (−8.6 %), JPEG-XL e9 (−7.2 %),
+    JPEG-LS (−13.6 %), FFV1 (−20.5 %) and x265 (−17.5 %, 15/15).
+  - **MosMedData (45 thick-slice CT, 8 mm):** Tomoz achieves 4.760 bits/sample —
+    smaller than JPEG-LS (−4.0 %, 45/45), FFV1 (−13.7 %, 45/45) and x265
+    (−19.6 %, 28/28), but 1.0 % larger than JPEG-XL e7 (smaller on 1/45) and
+    1.9 % larger than JPEG-XL e9 (0/45). At 8 mm slice spacing inter-slice
+    correlation vanishes, confirming that Tomoz's advantage over JPEG-XL comes
+    from volumetric context.
 - **Speed.** Tomoz encodes three times faster than JPEG-XL e7 and decodes at
   about 10 MB/s per core — slower than JPEG-XL decoding (24 MB/s), and much
   slower than JPEG-LS and HTJ2K (130–260 MB/s), which trade compression for

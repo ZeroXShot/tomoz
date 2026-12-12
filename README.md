@@ -21,9 +21,9 @@
 Medical images must be kept losslessly for years, and CT, MR and PET series
 are volumes whose slices are strongly correlated. The lossless codecs used in
 DICOM (JPEG-LS, JPEG 2000, HTJ2K, JPEG-XL) code each slice on its own.
-Learned codecs do much better in papers, but run on GPUs at well under
-1 MB/s and use floating point, so their output depends on the hardware —
-unusable for an archive that must decode identically in ten years.
+Learned codecs do much better in papers, but are built around GPUs and floating
+point, so their output depends on the hardware — unusable for an archive that
+must decode identically in ten years.
 
 Tomoz predicts every voxel from its 3-D neighbourhood with a small **integer**
 neural network and codes the residual with adaptive range coding. It runs on
@@ -88,6 +88,7 @@ import numpy as np, tomoz
 volume = np.load("ct.npy")                  # (slices, rows, columns), int16/uint16/uint8/int8
 data = tomoz.encode(volume)
 assert np.array_equal(tomoz.decode(data), volume)
+slab = tomoz.decode_slices(data, 40, 42)    # random access without decoding the rest
 print(tomoz.info(data)["bits_per_sample"])
 ```
 

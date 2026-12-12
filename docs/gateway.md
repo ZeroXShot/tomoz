@@ -93,7 +93,10 @@ have received no write for `compaction.quiet_seconds` and have at least
 
 An object overwritten or deleted while its series was being compacted keeps
 its new state; if no object moved, the archive is discarded. When the last
-object of an archive is overwritten or deleted, the archive is deleted.
+object of an archive is overwritten or deleted, the archive is deleted. Series
+whose compaction fails back off exponentially (1 min up to 1 h, reset when new
+objects arrive), and abandoned multipart uploads older than 24 h are reaped
+automatically.
 
 Compressed sizes depend on the data; the evaluation reports Tomoz on real
 series ([evaluation](evaluation.md)). Compacted objects answer reads with the
@@ -127,9 +130,10 @@ header `x-tomoz-storage: archive`.
 
 A read of a compacted object decodes only the tiles of the slab that holds
 its slices. An LRU cache bounded in bytes (`cache.max_bytes`) keeps opened
-archives (their decompressed metadata) and decoded slabs, so reading a whole
-series decodes each slab once: the first instance of a slab pays for it, the
-others are served from memory.
+archives (their decompressed metadata) and decoded slabs, coalescing concurrent
+misses for the same archive or slab (single-flight), so reading a whole series
+in parallel decodes each slab once: the first instance of a slab pays for it,
+the others share it from memory.
 
 ## Configuration
 
@@ -173,7 +177,8 @@ file readable only by the service.
 
 ## Operations
 
-- **Health:** `GET /_tomoz/health` answers `ok`.
+- **Health:** `GET /_tomoz/health` checks index connectivity and answers `ok`
+  (or `503 ServiceUnavailable`).
 - **Metrics:** `GET /_tomoz/metrics` in the Prometheus text format:
 
   | Metric | Type | Meaning |
