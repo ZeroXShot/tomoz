@@ -246,3 +246,42 @@ fn multipart_upload() {
     assert_eq!(data.len(), 1010);
     assert!(matches!(store.abort_upload("mp1", "big", &id), Err(StoreError::NoSuchUpload)));
 }
+
+#[test]
+fn delimiter_pagination_handles_final_common_prefix_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    store.create_bucket("delim").unwrap();
+    store.put("delim", "a/1", b"1", None).unwrap();
+    store.put("delim", "a/2", b"2", None).unwrap();
+    // Only one common prefix with multiple keys and max = 1 must not claim truncation.
+    let p = store.list("delim", "", Some("/"), None, 1).unwrap();
+    assert_eq!(p.prefixes, vec!["a/"]);
+    assert!(p.next.is_none(), "unexpected continuation token: {:?}", p.next);
+
+    // Adding a second prefix returns clean "a/" marker (no sentinel char) and pages cleanly.
+    store.put("delim", "b/1", b"3", None).unwrap();
+    let p1 = store.list("delim", "", Some("/"), None, 1).unwrap();
+    assert_eq!(p1.prefixes, vec!["a/"]);
+    assert_eq!(p1.next.as_deref(), Some("a/"));
+    let p2 = store.list("delim", "", Some("/"), p1.next.as_deref(), 1).unwrap();
+    assert_eq!(p2.prefixes, vec!["b/"]);
+    assert!(p2.next.is_none());
+}
+
+#[test]
+fn multipart_limits_and_bucket_deletion_with_pending_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).with_max_object_bytes(500);
+    assert!(store.healthy());
+    store.create_bucket("lim").unwrap();
+    let id = store.create_upload("lim", "huge", None).unwrap();
+    let e1 = store.upload_part("lim", "huge", &id, 1, &[1; 300]).unwrap();
+    let e2 = store.upload_part("lim", "huge", &id, 2, &[2; 300]).unwrap();
+    assert!(matches!(store.complete_upload("lim", "huge", &id, &[(1, e1), (2, e2)]), Err(StoreError::EntityTooLarge)));
+    // Bucket with pending upload cannot be deleted (BucketNotEmpty, not a foreign-key error).
+    assert!(matches!(store.delete_bucket("lim"), Err(StoreError::BucketNotEmpty)));
+    // Reaping expired uploads frees the parts and allows deleting the bucket.
+    assert_eq!(store.reap_uploads(0).unwrap(), 1);
+    store.delete_bucket("lim").unwrap();
+}

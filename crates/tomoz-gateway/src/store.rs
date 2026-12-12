@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::{Digest as _, Md5};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::Sha256;
 use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Volume};
 
@@ -53,6 +53,9 @@ pub enum StoreError {
     /// A multipart part is missing or does not match.
     #[error("invalid part: {0}")]
     InvalidPart(String),
+    /// The assembled object exceeds the configured maximum size.
+    #[error("object exceeds maximum allowed size")]
+    EntityTooLarge,
     /// Stored data failed verification.
     #[error("data corruption: {0}")]
     Corrupt(String),
@@ -166,15 +169,69 @@ pub struct StoreOptions {
     pub cache_bytes: u64,
 }
 
+/// Pool of read-only SQLite connections so WAL reads run concurrently without
+/// waiting on the writer mutex.
+struct ReadPool {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+}
+
+struct ReadConn<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("read connection present until drop")
+    }
+}
+
+impl Drop for ReadConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut idle = self.pool.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if idle.len() < 16 {
+                idle.push(conn);
+            }
+        }
+    }
+}
+
+impl ReadPool {
+    fn new(path: PathBuf) -> Self {
+        Self { path, idle: Mutex::new(Vec::new()) }
+    }
+
+    fn get(&self) -> Result<ReadConn<'_>, rusqlite::Error> {
+        let existing = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+        let conn = match existing {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                c.busy_timeout(std::time::Duration::from_secs(30))?;
+                c
+            }
+        };
+        Ok(ReadConn { pool: self, conn: Some(conn) })
+    }
+}
+
 /// The store.
 pub struct Store {
     dir: PathBuf,
     db: Mutex<Connection>,
+    readers: ReadPool,
     ids: Ids,
     models: ModelSet,
     registry: Vec<Model>,
     zstd_level: i32,
     slab: u16,
+    max_object_bytes: u64,
     cache: Cache,
     metrics: Arc<Metrics>,
 }
@@ -281,24 +338,40 @@ impl Store {
         for e in fs::read_dir(dir.join("tmp"))? {
             let _ = fs::remove_file(e?.path());
         }
-        let db = Connection::open(dir.join("index.sqlite"))?;
+        let db_path = dir.join("index.sqlite");
+        let db = Connection::open(&db_path)?;
         db.execute_batch(SCHEMA)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         let registry = vec![models.two_d.clone(), models.three_d.clone()];
         let store = Self {
             dir,
             db: Mutex::new(db),
+            readers: ReadPool::new(db_path),
             ids: Ids::new(),
             models,
             registry,
             zstd_level: options.zstd_level,
             slab: options.slab,
+            max_object_bytes: 4 << 30,
             cache: Cache::new(options.cache_bytes),
             metrics,
         };
         store.remove_orphans()?;
         store.refresh_gauges()?;
         Ok(store)
+    }
+
+    /// Sets the maximum size of an object assembled by a multipart upload.
+    #[must_use]
+    pub fn with_max_object_bytes(mut self, bytes: u64) -> Self {
+        self.max_object_bytes = bytes;
+        self
+    }
+
+    /// Checks that the index is reachable.
+    #[must_use]
+    pub fn healthy(&self) -> bool {
+        self.readers.get().and_then(|db| db.query_row("SELECT 1", [], |_| Ok(()))).is_ok()
     }
 
     /// The metrics the store updates.
@@ -315,6 +388,10 @@ impl Store {
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read_db(&self) -> Result<ReadConn<'_>, StoreError> {
+        Ok(self.readers.get()?)
     }
 
     fn raw_path(&self, blob: &str) -> PathBuf {
@@ -369,7 +446,7 @@ impl Store {
     ///
     /// Index errors.
     pub fn refresh_gauges(&self) -> Result<(), StoreError> {
-        let db = self.db();
+        let db = self.read_db()?;
         let (raw_n, raw_b): (i64, i64) =
             db.query_row("SELECT count(*), coalesce(sum(size), 0) FROM objects WHERE blob IS NOT NULL", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -418,7 +495,9 @@ impl Store {
     pub fn delete_bucket(&self, name: &str) -> Result<(), StoreError> {
         let db = self.db();
         let n: i64 = db.query_row("SELECT count(*) FROM objects WHERE bucket = ?1", [name], |r| r.get(0))?;
-        if n > 0 {
+        let pending_uploads: i64 =
+            db.query_row("SELECT count(*) FROM uploads WHERE bucket = ?1", [name], |r| r.get(0))?;
+        if n > 0 || pending_uploads > 0 {
             return Err(StoreError::BucketNotEmpty);
         }
         if db.execute("DELETE FROM buckets WHERE name = ?1", [name])? == 0 {
@@ -433,7 +512,7 @@ impl Store {
     ///
     /// Index errors.
     pub fn buckets(&self) -> Result<Vec<(String, i64)>, StoreError> {
-        let db = self.db();
+        let db = self.read_db()?;
         let mut stmt = db.prepare("SELECT name, created FROM buckets ORDER BY name")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -445,7 +524,7 @@ impl Store {
     ///
     /// Index errors.
     pub fn has_bucket(&self, name: &str) -> Result<bool, StoreError> {
-        Ok(self.db().query_row("SELECT 1 FROM buckets WHERE name = ?1", [name], |_| Ok(())).optional()?.is_some())
+        Ok(self.read_db()?.query_row("SELECT 1 FROM buckets WHERE name = ?1", [name], |_| Ok(())).optional()?.is_some())
     }
 
     fn require_bucket(&self, db: &Connection, bucket: &str) -> Result<(), StoreError> {
@@ -564,7 +643,7 @@ impl Store {
     ///
     /// [`StoreError::NoSuchBucket`], [`StoreError::NoSuchKey`].
     pub fn head(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StoreError> {
-        let db = self.db();
+        let db = self.read_db()?;
         self.require_bucket(&db, bucket)?;
         db.query_row(
             "SELECT size, etag, content_type, modified, archive IS NOT NULL FROM objects WHERE bucket = ?1 AND key = ?2",
@@ -606,7 +685,7 @@ impl Store {
     }
 
     fn locate(&self, bucket: &str, key: &str) -> Result<Located, StoreError> {
-        let db = self.db();
+        let db = self.read_db()?;
         self.require_bucket(&db, bucket)?;
         db.query_row(
             "SELECT o.size, o.etag, o.content_type, o.modified, o.blob, o.archive, o.instance, o.sha256, a.file
@@ -653,24 +732,25 @@ impl Store {
         Ok((location.meta, data))
     }
 
-    /// Restores one instance of an archive through the cache.
+    /// Restores one instance of an archive through the cache, coalescing
+    /// concurrent misses for the same archive or slab.
     fn restore(&self, id: i64, file: &str, instance: usize) -> Result<Vec<u8>, StoreError> {
         let corrupt = |e: tomoz_archive::Error| StoreError::Corrupt(format!("archive {file}: {e}"));
-        let entry = match self.cache.get(&CacheKey::Archive(id)) {
-            Some(Cached::Archive(a)) => {
-                self.metrics.cache_hits.inc();
-                a
-            }
-            _ => {
-                self.metrics.cache_misses.inc();
+        let (cached_archive, hit) =
+            self.cache.get_or_load(CacheKey::Archive(id), || -> Result<Cached, StoreError> {
                 let bytes = fs::read(self.archive_path(file))?;
                 let archive = tomoz_archive::Archive::open(&bytes).map_err(corrupt)?;
                 let metadata = archive.metadata().map_err(corrupt)?;
                 drop(archive);
-                let a = Arc::new(crate::cache::ArchiveEntry { bytes, metadata });
-                self.cache.insert(CacheKey::Archive(id), Cached::Archive(a.clone()));
-                a
-            }
+                Ok(Cached::Archive(Arc::new(crate::cache::ArchiveEntry { bytes, metadata })))
+            })?;
+        if hit {
+            self.metrics.cache_hits.inc();
+        } else {
+            self.metrics.cache_misses.inc();
+        }
+        let Cached::Archive(entry) = cached_archive else {
+            return Err(StoreError::Corrupt(format!("cache type mismatch for archive {file}")));
         };
         let archive = tomoz_archive::Archive::open(&entry.bytes).map_err(corrupt)?;
         if instance >= archive.instances().len() {
@@ -681,29 +761,27 @@ impl Store {
         };
         let options = DecodeOptions::with_registry(&self.registry);
         let stack_bytes = archive.stack(stack);
-        let slab = usize::from(tomoz_codec::inspect(stack_bytes).map_err(|e| StoreError::Corrupt(e.to_string()))?.slab);
+        let header = tomoz_codec::inspect(stack_bytes).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let slab = usize::from(header.slab);
+        let depth = header.depth as usize;
         let first_slab = range.start / slab;
         let slices = if range.end <= (first_slab + 1) * slab {
             // The common case: one slab, decoded once and shared by the
             // instances it holds.
             let key = CacheKey::Slab(id, stack, first_slab);
-            let volume = match self.cache.get(&key) {
-                Some(Cached::Slab(v)) => {
-                    self.metrics.cache_hits.inc();
-                    v
-                }
-                _ => {
-                    self.metrics.cache_misses.inc();
-                    let depth = tomoz_codec::inspect(stack_bytes).map_err(|e| StoreError::Corrupt(e.to_string()))?.depth
-                        as usize;
-                    let z = first_slab * slab..((first_slab + 1) * slab).min(depth);
-                    let v = Arc::new(
-                        tomoz_codec::decode_slices(stack_bytes, &options, z)
-                            .map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    );
-                    self.cache.insert(key, Cached::Slab(v.clone()));
-                    v
-                }
+            let (cached_slab, slab_hit) = self.cache.get_or_load(key, || -> Result<Cached, StoreError> {
+                let z = first_slab * slab..((first_slab + 1) * slab).min(depth);
+                let v = tomoz_codec::decode_slices(stack_bytes, &options, z)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                Ok(Cached::Slab(Arc::new(v)))
+            })?;
+            if slab_hit {
+                self.metrics.cache_hits.inc();
+            } else {
+                self.metrics.cache_misses.inc();
+            }
+            let Cached::Slab(volume) = cached_slab else {
+                return Err(StoreError::Corrupt(format!("cache type mismatch for slab {first_slab}")));
             };
             let plane = volume.height() * volume.width();
             let lo = (range.start - first_slab * slab) * plane;
@@ -755,10 +833,25 @@ impl Store {
         after: Option<&str>,
         max: usize,
     ) -> Result<Listing, StoreError> {
-        let db = self.db();
+        let db = self.read_db()?;
         self.require_bucket(&db, bucket)?;
         let mut listing = Listing::default();
-        let mut cursor = after.map_or_else(|| prefix.to_owned(), str::to_owned);
+        let delim = delimiter.filter(|d| !d.is_empty());
+        // If resuming from a common prefix returned on the previous page, jump
+        // past every key under it while keeping the external marker clean.
+        let mut cursor = match after {
+            Some(a) => {
+                if let Some(d) = delim
+                    && a.starts_with(prefix)
+                    && a[prefix.len()..].ends_with(d)
+                {
+                    format!("{a}\u{10FFFF}")
+                } else {
+                    a.to_owned()
+                }
+            }
+            None => prefix.to_owned(),
+        };
         let mut inclusive = after.is_none();
         let mut stmt_incl = db.prepare(
             "SELECT key, size, etag, content_type, modified, archive IS NOT NULL FROM objects
@@ -769,6 +862,8 @@ impl Store {
              WHERE bucket = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
         )?;
         let total = |l: &Listing| l.objects.len() + l.prefixes.len();
+        let mut last_returned = String::new();
+        let mut last_prefix: Option<String> = None;
         'scan: loop {
             const BATCH: usize = 256;
             let stmt = if inclusive { &mut stmt_incl } else { &mut stmt_excl };
@@ -788,30 +883,46 @@ impl Store {
                 break;
             }
             let n = rows.len();
+            let mut last_seen = String::new();
             for o in rows {
                 if !o.key.starts_with(prefix) {
                     break 'scan;
                 }
+                last_seen.clone_from(&o.key);
+                // Ignore further keys inside a common prefix already emitted
+                // before deciding whether the page is truncated.
+                if let Some(p) = &last_prefix
+                    && o.key.starts_with(p.as_str())
+                {
+                    continue;
+                }
+                last_prefix = None;
                 if total(&listing) == max {
-                    // Resume after the last key or common prefix returned.
-                    listing.next = Some(cursor.clone());
+                    listing.next = Some(last_returned);
                     break 'scan;
                 }
-                cursor.clone_from(&o.key);
-                inclusive = false;
-                if let Some(d) = delimiter.filter(|d| !d.is_empty())
+                if let Some(d) = delim
                     && let Some(pos) = o.key[prefix.len()..].find(d)
                 {
                     let common = o.key[..prefix.len() + pos + d.len()].to_owned();
-                    if listing.prefixes.last() != Some(&common) {
-                        listing.prefixes.push(common.clone());
-                    }
-                    // Skip every key under this prefix.
-                    cursor = format!("{common}\u{10FFFF}");
+                    listing.prefixes.push(common.clone());
+                    last_returned.clone_from(&common);
+                    last_prefix = Some(common);
                     continue;
                 }
+                last_returned.clone_from(&o.key);
                 listing.objects.push(o);
             }
+            inclusive = false;
+            cursor = match &last_prefix {
+                Some(p) => format!("{p}\u{10FFFF}"),
+                None => last_seen,
+            };
+            if n < BATCH && last_prefix.is_none() {
+                break;
+            }
+            // Even on a partial batch, if `last_prefix` was set on the last
+            // row there are no more rows in the bucket after it.
             if n < BATCH {
                 break;
             }
@@ -826,13 +937,24 @@ impl Store {
     ///
     /// Index errors.
     pub fn due(&self, quiet: u64, min_objects: u32) -> Result<Vec<String>, StoreError> {
-        let db = self.db();
+        Ok(self.due_with_activity(quiet, min_objects)?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// Like [`Store::due`], also returning each series' latest write timestamp
+    /// so callers can reset failure backoff when new objects arrive.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
+    pub fn due_with_activity(&self, quiet: u64, min_objects: u32) -> Result<Vec<(String, i64)>, StoreError> {
+        let db = self.read_db()?;
         let mut stmt = db.prepare(
-            "SELECT o.series FROM objects o JOIN series s ON s.key = o.series
+            "SELECT o.series, s.last_put FROM objects o JOIN series s ON s.key = o.series
              WHERE o.blob IS NOT NULL AND o.series IS NOT NULL AND s.last_put <= ?1
-             GROUP BY o.series HAVING count(*) >= ?2 ORDER BY min(s.last_put)",
+             GROUP BY o.series HAVING count(*) >= ?2 ORDER BY s.last_put",
         )?;
-        let rows = stmt.query_map(params![now() - quiet as i64, i64::from(min_objects)], |r| r.get(0))?;
+        let rows =
+            stmt.query_map(params![now() - quiet as i64, i64::from(min_objects)], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -843,7 +965,7 @@ impl Store {
     /// I/O, index and verification errors; on error nothing changes.
     pub fn compact(&self, series: &str) -> Result<Compaction, StoreError> {
         let members: Vec<(String, String, String, Vec<u8>)> = {
-            let db = self.db();
+            let db = self.read_db()?;
             let mut stmt = db.prepare(
                 "SELECT bucket, key, blob, sha256 FROM objects WHERE series = ?1 AND blob IS NOT NULL ORDER BY key",
             )?;
@@ -953,9 +1075,19 @@ impl Store {
         let etag = etag_of(&md5);
         let blob = self.ids.next();
         write_atomic(&self.dir.join("tmp"), &self.part_path(&blob), body)?;
-        let old: Option<String> = {
+        let result: Result<Option<String>, StoreError> = (|| {
             let mut db = self.db();
             let tx = db.transaction()?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3",
+                    params![upload, bucket, key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NoSuchUpload);
+            }
             let old = tx
                 .query_row("SELECT blob FROM parts WHERE upload = ?1 AND number = ?2", params![upload, number], |r| {
                     r.get(0)
@@ -966,7 +1098,14 @@ impl Store {
                 params![upload, number, body.len() as i64, etag, &md5[..], blob],
             )?;
             tx.commit()?;
-            old
+            Ok(old)
+        })();
+        let old = match result {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = fs::remove_file(self.part_path(&blob));
+                return Err(e);
+            }
         };
         if let Some(old) = old {
             let _ = fs::remove_file(self.part_path(&old));
@@ -975,7 +1114,7 @@ impl Store {
     }
 
     fn upload_exists(&self, bucket: &str, key: &str, upload: &str) -> Result<Option<String>, StoreError> {
-        self.db()
+        self.read_db()?
             .query_row(
                 "SELECT content_type FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3",
                 params![upload, bucket, key],
@@ -989,8 +1128,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`StoreError::NoSuchUpload`], [`StoreError::InvalidPart`] and the
-    /// errors of [`Store::put`].
+    /// [`StoreError::NoSuchUpload`], [`StoreError::InvalidPart`],
+    /// [`StoreError::EntityTooLarge`] and the errors of [`Store::put`].
     pub fn complete_upload(
         &self,
         bucket: &str,
@@ -1002,24 +1141,38 @@ impl Store {
         if parts.is_empty() || parts.windows(2).any(|w| w[0].0 >= w[1].0) {
             return Err(StoreError::InvalidPart("parts must be listed in ascending order".into()));
         }
-        let stored: Vec<(u32, String, Vec<u8>, String)> = {
-            let db = self.db();
-            let mut stmt = db.prepare("SELECT number, etag, md5, blob FROM parts WHERE upload = ?1 ORDER BY number")?;
-            let rows = stmt.query_map([upload], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let stored: Vec<(u32, u64, String, Vec<u8>, String)> = {
+            let db = self.read_db()?;
+            let mut stmt =
+                db.prepare("SELECT number, size, etag, md5, blob FROM parts WHERE upload = ?1 ORDER BY number")?;
+            let rows = stmt.query_map([upload], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
             rows.collect::<Result<_, _>>()?
         };
-        let mut body = Vec::new();
-        let mut md5s = Vec::new();
+        let mut selected = Vec::with_capacity(parts.len());
+        let mut total_size = 0u64;
         for (number, etag) in parts {
             let found = stored
                 .iter()
                 .find(|p| p.0 == *number)
                 .ok_or_else(|| StoreError::InvalidPart(format!("part {number} was not uploaded")))?;
-            if found.1.trim_matches('"') != etag.trim_matches('"') {
+            if found.2.trim_matches('"') != etag.trim_matches('"') {
                 return Err(StoreError::InvalidPart(format!("part {number} has a different ETag")));
             }
-            body.extend_from_slice(&fs::read(self.part_path(&found.3))?);
-            md5s.extend_from_slice(&found.2);
+            total_size = total_size.checked_add(found.1).ok_or(StoreError::EntityTooLarge)?;
+            if total_size > self.max_object_bytes {
+                return Err(StoreError::EntityTooLarge);
+            }
+            selected.push(found);
+        }
+        let capacity = usize::try_from(total_size).map_err(|_| StoreError::EntityTooLarge)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(capacity).map_err(|_| StoreError::EntityTooLarge)?;
+        let mut md5s = Vec::with_capacity(selected.len() * 16);
+        for found in selected {
+            body.extend_from_slice(&fs::read(self.part_path(&found.4))?);
+            md5s.extend_from_slice(&found.3);
         }
         let etag = format!(
             "\"{}-{}\"",
@@ -1027,8 +1180,35 @@ impl Store {
             parts.len()
         );
         let meta = self.put_with_etag(bucket, key, &body, content_type.as_deref(), etag)?;
-        self.abort_upload(bucket, key, upload)?;
+        let _ = self.abort_upload(bucket, key, upload);
         Ok(meta)
+    }
+
+    /// Removes abandoned multipart uploads older than `max_age_secs` and their
+    /// part files.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
+    pub fn reap_uploads(&self, max_age_secs: u64) -> Result<usize, StoreError> {
+        let cutoff = now() - max_age_secs as i64;
+        let (reaped, blobs): (usize, Vec<String>) = {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            let blobs = {
+                let mut stmt =
+                    tx.prepare("SELECT p.blob FROM parts p JOIN uploads u ON u.id = p.upload WHERE u.created <= ?1")?;
+                let rows = stmt.query_map([cutoff], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let n = tx.execute("DELETE FROM uploads WHERE created <= ?1", [cutoff])?;
+            tx.commit()?;
+            (n, blobs)
+        };
+        for b in blobs {
+            let _ = fs::remove_file(self.part_path(&b));
+        }
+        Ok(reaped)
     }
 
     /// Discards a multipart upload and its parts.

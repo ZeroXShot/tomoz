@@ -5,7 +5,8 @@
 //! Viewers read a series object after object, so caching the slab turns a
 //! series read into one decode per slab instead of one per object.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
 
 use lru::LruCache;
 use tomoz_codec::Volume;
@@ -45,22 +46,46 @@ impl Cached {
     }
 }
 
+struct Inflight {
+    done: Mutex<Option<Result<Cached, ()>>>,
+    ready: Condvar,
+}
+
 struct Inner {
     lru: LruCache<CacheKey, Cached>,
     used: u64,
+    inflight: HashMap<CacheKey, Arc<Inflight>>,
 }
 
-/// LRU cache with a byte budget.
+/// LRU cache with a byte budget and single-flight coalescing of misses.
 pub struct Cache {
     inner: Mutex<Inner>,
     budget: u64,
+}
+
+struct InflightGuard<'a> {
+    cache: &'a Cache,
+    key: CacheKey,
+    slot: Arc<Inflight>,
+    finished: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cache.lock().inflight.remove(&self.key);
+            let mut done = self.slot.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *done = Some(Err(()));
+            self.slot.ready.notify_all();
+        }
+    }
 }
 
 impl Cache {
     /// An empty cache of at most `budget` bytes.
     #[must_use]
     pub fn new(budget: u64) -> Self {
-        Self { inner: Mutex::new(Inner { lru: LruCache::unbounded(), used: 0 }), budget }
+        Self { inner: Mutex::new(Inner { lru: LruCache::unbounded(), used: 0, inflight: HashMap::new() }), budget }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -70,6 +95,56 @@ impl Cache {
     /// The entry for `key`, marked as recently used.
     pub fn get(&self, key: &CacheKey) -> Option<Cached> {
         self.lock().lru.get(key).cloned()
+    }
+
+    /// Returns the cached entry for `key`, or calls `load` once even when
+    /// several threads miss the same key concurrently. Returns `(value, hit)`,
+    /// where `hit` is `true` for a cache hit or a coalesced wait.
+    ///
+    /// # Errors
+    ///
+    /// Any error returned by `load`.
+    pub fn get_or_load<E>(&self, key: CacheKey, load: impl FnOnce() -> Result<Cached, E>) -> Result<(Cached, bool), E> {
+        let waiter = {
+            let mut inner = self.lock();
+            if let Some(v) = inner.lru.get(&key) {
+                return Ok((v.clone(), true));
+            }
+            if let Some(slot) = inner.inflight.get(&key) {
+                Some(slot.clone())
+            } else {
+                let slot = Arc::new(Inflight { done: Mutex::new(None), ready: Condvar::new() });
+                inner.inflight.insert(key, slot.clone());
+                drop(inner);
+                let mut guard = InflightGuard { cache: self, key, slot: slot.clone(), finished: false };
+                let res = load();
+                let outcome = match &res {
+                    Ok(v) => {
+                        self.insert(key, v.clone());
+                        Ok(v.clone())
+                    }
+                    Err(_) => Err(()),
+                };
+                self.lock().inflight.remove(&key);
+                {
+                    let mut done = slot.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *done = Some(outcome);
+                    slot.ready.notify_all();
+                }
+                guard.finished = true;
+                return res.map(|v| (v, false));
+            }
+        };
+        if let Some(slot) = waiter {
+            let mut done = slot.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while done.is_none() {
+                done = slot.ready.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if let Some(Ok(v)) = done.as_ref() {
+                return Ok((v.clone(), true));
+            }
+        }
+        load().map(|v| (v, false))
     }
 
     /// Inserts an entry, evicting the least recently used ones beyond the
@@ -136,5 +211,30 @@ mod tests {
         assert!(c.used() <= 100);
         c.forget_archive(1);
         assert!(c.get(&CacheKey::Slab(1, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn concurrent_misses_coalesce_into_one_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(Cache::new(1 << 20));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (c, l, b) = (cache.clone(), loads.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.get_or_load(CacheKey::Slab(7, 0, 0), || -> Result<Cached, ()> {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(slab(10))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let hits = handles.into_iter().map(|h| h.join().unwrap().1).filter(|&hit| hit).count();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(hits, 7);
     }
 }

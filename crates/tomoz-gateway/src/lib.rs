@@ -70,10 +70,15 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
         slab: config.compaction.slab,
         cache_bytes: config.cache.max_bytes,
     };
+    let max_object_bytes = config.limits.max_object_bytes;
     let s = Arc::new(
         tokio::task::spawn_blocking({
             let metrics = metrics.clone();
-            move || store::Store::open(&options, models, metrics)
+            move || {
+                Ok::<_, store::StoreError>(
+                    store::Store::open(&options, models, metrics)?.with_max_object_bytes(max_object_bytes),
+                )
+            }
         })
         .await
         .map_err(|e| StartError::Store(store::StoreError::Io(std::io::Error::other(e))))??,
@@ -85,13 +90,15 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
         .await
         .map_err(|source| StartError::Bind { addr: config.listen, source })?;
     tracing::info!(addr = %config.listen, data_dir = %config.data_dir.display(), "gateway listening");
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let compactor = config.compaction.enabled.then(|| {
-        tokio::spawn(server::compactor(
+        tokio::spawn(server::compactor_until(
             s.clone(),
             config.compaction.quiet_seconds,
             config.compaction.min_objects,
             Duration::from_secs(config.compaction.interval_seconds),
             config.compaction.workers,
+            stop_rx,
         ))
     });
     let gauges = tokio::spawn({
@@ -106,8 +113,11 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
     });
     let gateway = Arc::new(s3::Gateway::new(s, Arc::new(config), credentials, metrics));
     let result = server::serve(gateway, listener, shutdown).await;
-    if let Some(c) = compactor {
-        c.abort();
+    let _ = stop_tx.send(true);
+    if let Some(c) = compactor
+        && tokio::time::timeout(Duration::from_secs(60), c).await.is_err()
+    {
+        tracing::warn!("compactions still in progress after 60 s");
     }
     gauges.abort();
     result.map_err(|source| StartError::Bind { addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)), source })

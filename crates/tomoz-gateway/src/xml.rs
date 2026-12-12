@@ -25,7 +25,36 @@ pub fn escape(s: &str) -> String {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                e if e.starts_with("#x") || e.starts_with("#X") => {
+                    u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
+                }
+                e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// ISO 8601 timestamp of seconds since the epoch.
@@ -239,18 +268,31 @@ pub fn copy_result(etag: &str, modified: i64) -> String {
     )
 }
 
-/// Text of every `<tag>...</tag>` element, in order. Enough for the small,
-/// flat request documents of S3 (no attributes, no nesting of the same tag).
+/// Text of every `<tag>...</tag>` element (tolerating attributes and optional
+/// namespace prefixes like `<s3:Part xmlns="...">`), in order.
 fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after = &rest[start + open.len()..];
-        let Some(end) = after.find(&close) else { break };
-        out.push(&after[..end]);
-        rest = &after[end + close.len()..];
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else { break };
+        let head = &after_lt[..gt];
+        if head.starts_with('/') || head.starts_with('!') || head.starts_with('?') || head.ends_with('/') {
+            rest = &after_lt[gt + 1..];
+            continue;
+        }
+        let name_end = head.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(head.len());
+        let full_name = &head[..name_end];
+        let local = full_name.rsplit_once(':').map_or(full_name, |(_, l)| l);
+        let body = &after_lt[gt + 1..];
+        if local == tag {
+            let close = format!("</{full_name}>");
+            let Some(end) = body.find(&close) else { break };
+            out.push(&body[..end]);
+            rest = &body[end + close.len()..];
+        } else {
+            rest = body;
+        }
     }
     out
 }
@@ -261,7 +303,11 @@ fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
 ///
 /// A message for malformed documents.
 pub fn parse_complete(xml: &str) -> Result<Vec<(u32, String)>, String> {
-    elements(xml, "Part")
+    let parts = elements(xml, "Part");
+    if parts.is_empty() {
+        return Err("missing Part elements".into());
+    }
+    parts
         .into_iter()
         .map(|part| {
             let number =
@@ -273,12 +319,20 @@ pub fn parse_complete(xml: &str) -> Result<Vec<(u32, String)>, String> {
 }
 
 /// Keys of a `Delete` (multi-object delete) request and its quiet flag.
-#[must_use]
-pub fn parse_delete(xml: &str) -> (Vec<String>, bool) {
-    let keys =
-        elements(xml, "Object").into_iter().filter_map(|o| elements(o, "Key").first().map(|k| unescape(k))).collect();
-    let quiet = elements(xml, "Quiet").first().is_some_and(|q| q.trim().eq_ignore_ascii_case("true"));
-    (keys, quiet)
+///
+/// # Errors
+///
+/// A message for malformed documents.
+pub fn parse_delete(xml: &str) -> Result<(Vec<String>, bool), String> {
+    let docs = elements(xml, "Delete");
+    let body = docs.first().ok_or("missing Delete element")?;
+    let mut keys = Vec::new();
+    for obj in elements(body, "Object") {
+        let key = elements(obj, "Key").first().map(|k| unescape(k)).ok_or("missing Key in Object")?;
+        keys.push(key);
+    }
+    let quiet = elements(body, "Quiet").first().is_some_and(|q| q.trim().eq_ignore_ascii_case("true"));
+    Ok((keys, quiet))
 }
 
 #[cfg(test)]
@@ -293,10 +347,12 @@ mod tests {
 
     #[test]
     fn request_documents() {
-        let xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;a&quot;</ETag></Part><Part><ETag>\"b\"</ETag><PartNumber>2</PartNumber></Part></CompleteMultipartUpload>";
+        let xml = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber><ETag>&quot;a&quot;</ETag></Part><Part attr=\"x\"><ETag>&#34;b&#x22;</ETag><PartNumber>2</PartNumber></Part></CompleteMultipartUpload>";
         assert_eq!(parse_complete(xml).unwrap(), vec![(1, "\"a\"".into()), (2, "\"b\"".into())]);
-        let xml = "<Delete><Quiet>true</Quiet><Object><Key>a&amp;b</Key></Object><Object><Key>c</Key><VersionId>x</VersionId></Object></Delete>";
-        assert_eq!(parse_delete(xml), (vec!["a&b".into(), "c".into()], true));
+        let xml = "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet><Object><Key>a&amp;lt;b</Key></Object><s3:Object><s3:Key>c&#39;d</s3:Key><VersionId>x</VersionId></s3:Object></Delete>";
+        assert_eq!(parse_delete(xml).unwrap(), (vec!["a&lt;b".into(), "c'd".into()], true));
+        assert!(parse_delete("not xml").is_err());
+        assert!(parse_complete("<CompleteMultipartUpload/>").is_err());
         assert_eq!(unhex(&hex("key/é".as_bytes())).as_deref(), Some("key/é"));
         assert_eq!(unhex("+1"), None); // found by fuzzing
         assert_eq!(escape("<a&'\u{1}>"), "&lt;a&amp;&apos;&#x1;&gt;");

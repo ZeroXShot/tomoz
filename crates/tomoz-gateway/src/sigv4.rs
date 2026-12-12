@@ -340,6 +340,33 @@ pub fn unauthenticated_payload(headers: &[(String, String)]) -> Payload {
     }
 }
 
+/// Extracts and checks the payload of a request body, taking ownership to avoid
+/// an extra copy for unchunked payloads.
+///
+/// # Errors
+///
+/// As [`payload`].
+pub fn payload_owned(
+    body: Vec<u8>,
+    mode: &Payload,
+    verified: Option<&Verified>,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, AuthError> {
+    let data = match mode {
+        Payload::Hashed(h) => {
+            if !same(&sha256_hex(&body), h) {
+                return Err(AuthError::Payload("SHA-256 of the body differs from x-amz-content-sha256"));
+            }
+            body
+        }
+        Payload::Unsigned => body,
+        Payload::SignedChunks { trailer } => dechunk(&body, verified, *trailer, headers)?,
+        Payload::UnsignedChunks => dechunk(&body, None, true, headers)?,
+    };
+    check_checksums(&data, headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
+    Ok(data)
+}
+
 /// Extracts and checks the payload of a request body.
 ///
 /// `verified` is `None` when authentication is disabled; chunk signatures
@@ -355,20 +382,7 @@ pub fn payload(
     verified: Option<&Verified>,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>, AuthError> {
-    let data = match mode {
-        Payload::Hashed(h) => {
-            if !same(&sha256_hex(body), h) {
-                return Err(AuthError::Payload("SHA-256 of the body differs from x-amz-content-sha256"));
-            }
-            body.to_vec()
-        }
-        Payload::Unsigned => body.to_vec(),
-        Payload::SignedChunks { trailer } => dechunk(body, verified, *trailer, headers)?,
-        Payload::UnsignedChunks => dechunk(body, None, true, headers)?,
-    };
-    // Checksums sent as headers (trailers are checked while de-chunking).
-    check_checksums(&data, headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
-    Ok(data)
+    payload_owned(body.to_vec(), mode, verified, headers)
 }
 
 fn check_checksums<'a>(data: &[u8], fields: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), AuthError> {
@@ -434,6 +448,7 @@ fn dechunk(
     if trailer {
         let mut fields = Vec::new();
         let mut canonical = String::new();
+        let mut saw_trailer_sig = false;
         loop {
             let line_end = find_crlf(body, pos).ok_or(bad("trailer"))?;
             let line = std::str::from_utf8(&body[pos..line_end]).map_err(|_| bad("trailer"))?;
@@ -454,11 +469,15 @@ fn dechunk(
                     if !same(&hex(&hmac(&v.signing_key, sts.as_bytes())), value.trim()) {
                         return Err(bad("trailer signature"));
                     }
+                    saw_trailer_sig = true;
                 }
                 continue;
             }
             canonical.push_str(&format!("{name}:{}\n", value.trim()));
             fields.push((name, value.trim().to_owned()));
+        }
+        if verified.is_some() && !saw_trailer_sig {
+            return Err(bad("trailer signature missing"));
         }
         check_checksums(&out, fields.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
     } else if body.get(pos..pos + 2) == Some(b"\r\n") {
@@ -585,6 +604,38 @@ mod tests {
         assert_eq!(payload(body.as_bytes(), &Payload::UnsignedChunks, None, &headers).unwrap(), data);
         let wrong = body.replace(&crc, "AAAAAA==");
         assert!(payload(wrong.as_bytes(), &Payload::UnsignedChunks, None, &headers).is_err());
+    }
+
+    #[test]
+    fn signed_chunks_with_trailer_require_trailer_signature() {
+        let v = Verified {
+            access_key: "AKID".into(),
+            payload: Payload::SignedChunks { trailer: true },
+            signing_key: b"signing-key".to_vec(),
+            seed: "0".repeat(64),
+            date: "20261002T000000Z".into(),
+            scope: "20261002/us-east-1/s3/aws4_request".into(),
+        };
+        let sts0 =
+            format!("AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{}\n{EMPTY_SHA256}\n{EMPTY_SHA256}", v.date, v.scope, v.seed);
+        let sig0 = hex(&hmac(&v.signing_key, sts0.as_bytes()));
+        let crc = base64_lite::encode(&crc32fast::hash(b"").to_be_bytes());
+        let unsigned_trailer = format!("0;chunk-signature={sig0}\r\nx-amz-checksum-crc32:{crc}\r\n\r\n");
+        assert_eq!(
+            payload(unsigned_trailer.as_bytes(), &v.payload, Some(&v), &[]).unwrap_err(),
+            AuthError::Payload("trailer signature missing")
+        );
+        let trailer_canon = format!("x-amz-checksum-crc32:{crc}\n");
+        let tsts = format!(
+            "AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{sig0}\n{}",
+            v.date,
+            v.scope,
+            sha256_hex(trailer_canon.as_bytes())
+        );
+        let tsig = hex(&hmac(&v.signing_key, tsts.as_bytes()));
+        let signed_trailer =
+            format!("0;chunk-signature={sig0}\r\nx-amz-checksum-crc32:{crc}\r\nx-amz-trailer-signature:{tsig}\r\n\r\n");
+        assert_eq!(payload(signed_trailer.as_bytes(), &v.payload, Some(&v), &[]).unwrap(), b"");
     }
 
     #[test]

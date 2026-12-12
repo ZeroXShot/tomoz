@@ -3,9 +3,9 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use md5::{Digest as _, Md5};
@@ -75,6 +75,11 @@ impl From<StoreError> for S3Error {
             }
             StoreError::InvalidArgument(m) => Self::new(StatusCode::BAD_REQUEST, "InvalidArgument", m),
             StoreError::InvalidPart(m) => Self::new(StatusCode::BAD_REQUEST, "InvalidPart", m),
+            StoreError::EntityTooLarge => Self::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "EntityTooLarge",
+                "Your proposed upload exceeds the maximum allowed size",
+            ),
             e => {
                 tracing::error!(error = %e, "store failure");
                 Self::new(
@@ -94,7 +99,7 @@ fn now() -> i64 {
 }
 
 fn http_date(t: i64) -> String {
-    httpdate::fmt_http_date(UNIX_EPOCH + std::time::Duration::from_secs(t.max(0) as u64))
+    httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(t.max(0) as u64))
 }
 
 fn xml_reply(status: StatusCode, body: String) -> Reply {
@@ -198,19 +203,61 @@ where
     Ok(reply)
 }
 
-async fn read_body<B>(body: B, limit: usize) -> Result<Bytes, S3Error>
+/// Maximum time a request body may go without making progress before the
+/// connection is rejected (Slowloris guard).
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn read_body<B>(body: B, limit: usize, declared_len: Option<usize>) -> Result<Vec<u8>, S3Error>
 where
     B: hyper::body::Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    match Limited::new(body, limit).collect().await {
-        Ok(c) => Ok(c.to_bytes()),
-        Err(e) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => Err(S3Error::new(
+    if let Some(len) = declared_len
+        && len > limit
+    {
+        return Err(S3Error::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "EntityTooLarge",
             "Your proposed upload exceeds the maximum allowed size",
-        )),
-        Err(e) => Err(S3Error::new(StatusCode::BAD_REQUEST, "IncompleteBody", format!("reading the body failed: {e}"))),
+        ));
+    }
+    let mut limited = std::pin::pin!(Limited::new(body, limit));
+    let mut out = Vec::with_capacity(declared_len.unwrap_or(0).min(1 << 20));
+    loop {
+        let next = tokio::time::timeout(BODY_IDLE_TIMEOUT, limited.as_mut().frame()).await.map_err(|_| {
+            S3Error::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "RequestTimeout",
+                "Your socket connection to the server was not read from or written to within the timeout period",
+            )
+        })?;
+        match next {
+            None => return Ok(out),
+            Some(Ok(frame)) => {
+                if let Ok(mut data) = frame.into_data() {
+                    while data.has_remaining() {
+                        let chunk = data.chunk();
+                        out.extend_from_slice(chunk);
+                        let n = chunk.len();
+                        data.advance(n);
+                    }
+                }
+            }
+            Some(Err(e)) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
+                return Err(S3Error::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "EntityTooLarge",
+                    "Your proposed upload exceeds the maximum allowed size",
+                ));
+            }
+            Some(Err(e)) => {
+                return Err(S3Error::new(
+                    StatusCode::BAD_REQUEST,
+                    "IncompleteBody",
+                    format!("reading the body failed: {e}"),
+                ));
+            }
+        }
     }
 }
 
@@ -231,7 +278,16 @@ where
     let path = parts.uri.path().to_owned();
     // Internal endpoints: '_' cannot start a bucket name.
     if path == "/_tomoz/health" {
-        return (Operation::Other, Ok(Response::new(Full::new(Bytes::from_static(b"ok\n")))));
+        let store = gw.store.clone();
+        let ok = tokio::task::spawn_blocking(move || store.healthy()).await.unwrap_or(false);
+        return if ok {
+            (Operation::Other, Ok(Response::new(Full::new(Bytes::from_static(b"ok\n")))))
+        } else {
+            (
+                Operation::Other,
+                Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "index is not reachable")),
+            )
+        };
     }
     if path == "/_tomoz/metrics" {
         let mut r = Response::new(Full::new(Bytes::from(gw.metrics.render(gw.store.cache_bytes()))));
@@ -246,13 +302,24 @@ where
     };
     let op = operation(&parts.method, &target, &params);
     let headers = header_list(&parts.headers);
+    // Authenticate request headers before buffering any body bytes so
+    // unauthenticated clients cannot allocate memory on the gateway.
+    let auth = match verify_headers(gw, &parts.method, &path, &query, &headers) {
+        Ok(a) => a,
+        Err(e) => {
+            gw.metrics.auth_failures.inc();
+            return (op, Err(e));
+        }
+    };
     // Room for aws-chunked framing on top of the largest object.
     let limit = usize::try_from(gw.config.limits.max_object_bytes).unwrap_or(usize::MAX).saturating_add(1 << 20);
-    let raw = match read_body(body, limit).await {
+    let declared_len =
+        headers.iter().find(|(n, _)| n == "content-length").and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    let raw = match read_body(body, limit, declared_len).await {
         Ok(b) => b,
         Err(e) => return (op, Err(e)),
     };
-    let data = match authenticate(gw, &parts.method, &path, &query, &headers, &raw) {
+    let data = match verify_payload(auth, &headers, raw) {
         Ok(d) => d,
         Err(e) => {
             gw.metrics.auth_failures.inc();
@@ -276,16 +343,19 @@ fn operation(method: &Method, target: &Target, params: &[(String, String)]) -> O
     }
 }
 
-fn authenticate(
+enum AuthContext {
+    Verified(sigv4::Verified),
+    Unauthenticated(sigv4::Payload),
+}
+
+fn verify_headers(
     gw: &Gateway,
     method: &Method,
     path: &str,
     query: &str,
     headers: &[(String, String)],
-    raw: &[u8],
-) -> Result<Vec<u8>, S3Error> {
-    let bad_digest = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", m.to_owned());
-    let data = match (gw.config.auth.mode, &gw.credentials) {
+) -> Result<AuthContext, S3Error> {
+    match (gw.config.auth.mode, &gw.credentials) {
         (AuthMode::Sigv4, Some(creds)) => {
             let req = SignedRequest { method: method.as_str(), path, query, headers };
             let skew = gw.config.auth.max_clock_skew_seconds as i64;
@@ -307,14 +377,23 @@ fn authenticate(
                 ),
                 e => S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", e.to_string()),
             })?;
-            sigv4::payload(raw, &verified.payload, Some(&verified), headers).map_err(|e| bad_digest(&e.to_string()))?
+            Ok(AuthContext::Verified(verified))
         }
         (AuthMode::Sigv4, None) => {
-            return Err(S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", "no credentials configured"));
+            Err(S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", "no credentials configured"))
         }
-        (AuthMode::None, _) => {
-            let mode = sigv4::unauthenticated_payload(headers);
-            sigv4::payload(raw, &mode, None, headers).map_err(|e| bad_digest(&e.to_string()))?
+        (AuthMode::None, _) => Ok(AuthContext::Unauthenticated(sigv4::unauthenticated_payload(headers))),
+    }
+}
+
+fn verify_payload(auth: AuthContext, headers: &[(String, String)], raw: Vec<u8>) -> Result<Vec<u8>, S3Error> {
+    let bad_digest = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", m.to_owned());
+    let data = match auth {
+        AuthContext::Verified(v) => {
+            sigv4::payload_owned(raw, &v.payload, Some(&v), headers).map_err(|e| bad_digest(&e.to_string()))?
+        }
+        AuthContext::Unauthenticated(mode) => {
+            sigv4::payload_owned(raw, &mode, None, headers).map_err(|e| bad_digest(&e.to_string()))?
         }
     };
     if let Some((_, md5)) = headers.iter().find(|(n, _)| n == "content-md5") {
@@ -465,7 +544,8 @@ async fn dispatch(
         (&Method::POST, Target::Bucket(b)) if has(params, "delete") => {
             let text = String::from_utf8(data)
                 .map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", "invalid UTF-8"))?;
-            let (keys, quiet) = xml::parse_delete(&text);
+            let (keys, quiet) =
+                xml::parse_delete(&text).map_err(|e| S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", e))?;
             if keys.len() > 1000 {
                 return Err(S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", "at most 1000 keys per request"));
             }
@@ -614,5 +694,44 @@ mod tests {
         assert!(matches!(target("/b/").unwrap(), Target::Bucket(b) if b == "b"));
         assert!(matches!(target("/b/a%20b/c").unwrap(), Target::Object(b, k) if b == "b" && k == "a b/c"));
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn unauthenticated_request_is_rejected_before_reading_body() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        struct TrapBody(Arc<AtomicBool>);
+        impl hyper::body::Body for TrapBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+                self.0.store(true, Ordering::SeqCst);
+                Poll::Ready(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { data_dir: dir.path().to_path_buf(), ..Config::default() };
+        let metrics = Arc::new(Metrics::default());
+        let opts =
+            crate::store::StoreOptions { dir: dir.path().to_path_buf(), zstd_level: 3, slab: 4, cache_bytes: 1 << 20 };
+        let store = Arc::new(Store::open(&opts, tomoz_codec::ModelSet::untrained(), metrics.clone()).unwrap());
+        let gw = Arc::new(Gateway::new(
+            store,
+            Arc::new(config),
+            Some(Credentials::single("AKID", "secret-key-1234")),
+            metrics,
+        ));
+        let polled = Arc::new(AtomicBool::new(false));
+        let req = Request::builder().method(Method::PUT).uri("/b/k").body(TrapBody(polled.clone())).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(handle(gw, req)).unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst), "body was polled despite failed authentication");
     }
 }
