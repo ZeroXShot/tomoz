@@ -197,7 +197,7 @@ fn is_vr(vr: &[u8]) -> bool {
 
 /// VRs whose explicit encoding has two reserved bytes and a 32-bit length.
 fn has_long_length(vr: [u8; 2]) -> bool {
-    matches!(&vr, b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"UC" | b"UR" | b"UT" | b"UN")
+    matches!(&vr, b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"SV" | b"UC" | b"UN" | b"UR" | b"UT" | b"UV")
 }
 
 /// A decoded element header.

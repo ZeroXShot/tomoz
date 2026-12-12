@@ -28,7 +28,7 @@ impl Builder {
         self.u16(t.1);
         if t.0 == 0xFFFE || !self.explicit {
             self.u32(len);
-        } else if matches!(vr, b"OB" | b"OW" | b"SQ" | b"UN" | b"UT") {
+        } else if matches!(vr, b"OB" | b"OW" | b"SQ" | b"SV" | b"UN" | b"UT" | b"UV") {
             self.out.extend_from_slice(vr);
             self.out.extend_from_slice(&[0, 0]);
             self.u32(len);
@@ -217,6 +217,26 @@ fn bare_data_set_without_meta() {
     assert_eq!(p.encoding, DatasetEncoding::ImplicitLittle);
     let span = p.pixel.unwrap();
     assert_eq!(&ds[span.value_start..span.value_end], &pixels[..]);
+}
+
+#[test]
+fn sv_and_uv_long_vrs_are_parsed() {
+    for (syntax, big) in [(ts::EXPLICIT_VR_LITTLE_ENDIAN, false), (ts::EXPLICIT_VR_BIG_ENDIAN, true)] {
+        let mut b = Builder::new(true, big);
+        let sv_bytes = if big { (-42i64).to_be_bytes() } else { (-42i64).to_le_bytes() };
+        let uv_bytes = if big { 99u64.to_be_bytes() } else { 99u64.to_le_bytes() };
+        b.element(tomoz_dicom::Tag(0x0018, 0x9901), b"SV", &sv_bytes)
+            .element(tomoz_dicom::Tag(0x0018, 0x9902), b"UV", &uv_bytes)
+            .us(tag::ROWS, 2)
+            .us(tag::COLUMNS, 2)
+            .us(tag::BITS_ALLOCATED, 8)
+            .element(tag::PIXEL_DATA, b"OB", &[1, 2, 3, 4]);
+        let mut bytes = meta(syntax);
+        bytes.extend_from_slice(&b.out);
+        let p = parse(&bytes).unwrap();
+        let span = p.pixel.expect("pixel data after SV/UV elements");
+        assert_eq!(&bytes[span.value_start..span.value_end], &[1, 2, 3, 4]);
+    }
 }
 
 #[test]
