@@ -76,7 +76,8 @@ struct Codable {
     order: (i64, i64, String),
 }
 
-/// Grouping key: instances of one stack share a series and a geometry.
+/// Grouping key: instances of one stack share a series, acquisition/echo/phase
+/// identity, geometry and whether a spatial slice position is known.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct StackKey {
     series: String,
@@ -85,6 +86,10 @@ struct StackKey {
     bits_stored: u8,
     signed: bool,
     orientation: Option<[i64; 6]>,
+    acquisition: Option<i64>,
+    echo: Option<i64>,
+    temporal: Option<i64>,
+    has_position: bool,
     /// Multi-frame instances get a stack of their own.
     multiframe: Option<usize>,
 }
@@ -135,6 +140,7 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
             Ok((parsed, layout, samples)) => {
                 let span = parsed.pixel.expect("classified files have pixel data");
                 let a = &parsed.attributes;
+                let pos = slice_position(&parsed);
                 let key = StackKey {
                     series: a.series_instance_uid.clone().unwrap_or_default(),
                     rows: layout.rows,
@@ -142,10 +148,14 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
                     bits_stored: layout.bits_stored,
                     signed: layout.signed,
                     orientation: a.image_orientation.map(|o| o.map(|v| (v * 1e3).round() as i64)),
+                    acquisition: a.acquisition_number,
+                    echo: a.echo_number,
+                    temporal: a.temporal_position,
+                    has_position: pos.is_some(),
                     multiframe: (layout.frames > 1).then_some(index),
                 };
                 let order = (
-                    slice_position(&parsed).unwrap_or(i64::MIN),
+                    pos.unwrap_or(i64::MIN),
                     a.instance_number.unwrap_or(0),
                     a.sop_instance_uid.clone().unwrap_or_default(),
                 );
@@ -165,7 +175,13 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
                 });
             }
             Err(reason) => {
-                let frame = zstd::bulk::compress(bytes, options.zstd_level).map_err(|e| Error::Zstd(e.to_string()))?;
+                // Already-compressed instances gain almost nothing from high
+                // zstd levels while burning significant CPU.
+                let level = match reason {
+                    StoredReason::Encapsulated | StoredReason::Deflated => options.zstd_level.min(1),
+                    _ => options.zstd_level,
+                };
+                let frame = zstd::bulk::compress(bytes, level).map_err(|e| Error::Zstd(e.to_string()))?;
                 entries[index] = Some(InstanceEntry {
                     name: name.clone(),
                     size: bytes.len() as u64,

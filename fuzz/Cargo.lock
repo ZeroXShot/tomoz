@@ -774,7 +774,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "tomoz-archive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32c",
  "sha2",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32c",
  "rayon",
@@ -798,14 +798,14 @@ dependencies = [
 
 [[package]]
 name = "tomoz-dicom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "tomoz-entropy"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tomoz-fuzz"
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-nn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

@@ -202,6 +202,43 @@ fn corruption_never_restores_wrong_bytes() {
 }
 
 #[test]
+fn unpositioned_slice_does_not_disable_3d_for_positioned_slices() {
+    // Three positioned CT slices plus one derived slice without ImagePositionPatient
+    // in the same series: positioned slices keep 3-D inter-slice prediction in
+    // their own stack instead of falling back to slab = 1 for the whole series.
+    let mut files: Vec<(String, Vec<u8>)> =
+        (0..3).map(|i| (format!("ct{i}.dcm"), ct_slice("8.7", i, i as f64, 1, false))).collect();
+    files.push((
+        "derived.dcm".into(),
+        file("1.2.840.10008.1.2.1", |d| {
+            d.el(0x0008, 0x0018, b"UI", b"1.2.3.8.7.99")
+                .el(0x0008, 0x0060, b"CS", b"CT")
+                .el(0x0020, 0x000E, b"UI", b"8.7")
+                .el(0x0020, 0x0037, b"DS", b"1\\0\\0\\0\\1\\0")
+                .us(0x0028, 0x0002, 1)
+                .el(0x0028, 0x0004, b"CS", b"MONOCHROME2")
+                .us(0x0028, 0x0010, 20)
+                .us(0x0028, 0x0011, 24)
+                .us(0x0028, 0x0100, 16)
+                .us(0x0028, 0x0101, 12)
+                .us(0x0028, 0x0102, 11)
+                .us(0x0028, 0x0103, 1);
+            d.el(0x7FE0, 0x0010, b"OW", &vec![0u8; 20 * 24 * 2]);
+        }),
+    ));
+    let (bytes, report) = pack_and_restore(&files);
+    assert_eq!(report.stacks, 2);
+    let archive = Archive::open(&bytes).unwrap();
+    let slabs: Vec<(u32, u16)> = (0..archive.stack_count())
+        .map(|i| {
+            let h = tomoz_codec::inspect(archive.stack(i)).unwrap();
+            (h.depth, h.slab)
+        })
+        .collect();
+    assert!(slabs.iter().any(|&(d, s)| d == 3 && s > 1), "positioned stack lost 3-D coding: {slabs:?}");
+}
+
+#[test]
 fn empty_input() {
     let (bytes, report) = pack_and_restore(&[]);
     assert_eq!(report.instances, 0);

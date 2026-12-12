@@ -11,16 +11,9 @@ fuzz_target!(|input: &[u8]| {
     let models = ModelSet::builtin();
     let mut owned = rest.to_vec();
     if flags & 1 == 1 {
-        // Point every stack at the built-in models (see `retarget`).
-        let spans: Vec<(usize, usize)> = match Archive::open(rest) {
-            Ok(a) => (0..a.stack_count())
-                .map(|i| (a.stack(i).as_ptr() as usize - rest.as_ptr() as usize, a.stack(i).len()))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        for (offset, len) in spans {
-            tomoz_fuzz::retarget(&mut owned[offset..offset + len], &models);
-        }
+        // Repair archive CRCs and point every stack at the built-in models so
+        // mutated headers and instance tables reach decoding.
+        tomoz_fuzz::retarget_archive(&mut owned, &models);
     }
     let data = owned.as_slice();
     let Ok(archive) = Archive::open(data) else { return };

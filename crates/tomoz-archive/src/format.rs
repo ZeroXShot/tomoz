@@ -79,13 +79,21 @@ pub struct InstanceEntry {
 }
 
 impl InstanceEntry {
-    /// Bytes of the instance's region in the decompressed metadata.
-    fn meta_len(&self) -> u64 {
+    /// Bytes of the instance's region in the decompressed metadata, or `None`
+    /// if the sum overflows.
+    fn meta_len(&self) -> Option<u64> {
         match &self.kind {
-            InstanceKind::Stored { .. } => 0,
+            InstanceKind::Stored { .. } => Some(0),
             InstanceKind::Coded { layout, convention, prefix, suffix, trailing, .. } => {
-                let irregular = if *convention == BitConvention::Irregular { 2 * layout.samples() as u64 } else { 0 };
-                prefix + suffix + u64::from(*trailing) + irregular
+                let irregular = if *convention == BitConvention::Irregular {
+                    u64::from(layout.rows)
+                        .checked_mul(u64::from(layout.columns))?
+                        .checked_mul(u64::from(layout.frames))?
+                        .checked_mul(2)?
+                } else {
+                    0
+                };
+                prefix.checked_add(*suffix)?.checked_add(u64::from(*trailing))?.checked_add(irregular)
             }
         }
     }
@@ -154,6 +162,12 @@ impl InstanceEntry {
                     signed: b[3] == 1,
                     big_endian: b[4] == 1,
                 };
+                let addressable = u64::from(rows)
+                    .checked_mul(u64::from(columns))
+                    .and_then(|n| n.checked_mul(u64::from(frames)))
+                    .and_then(|n| n.checked_mul(u64::from(layout.bits_allocated / 8)))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .is_some_and(|n| isize::try_from(n).is_ok());
                 let valid = matches!(layout.bits_allocated, 8 | 16)
                     && layout.bits_stored >= 1
                     && layout.bits_stored <= layout.bits_allocated
@@ -163,7 +177,9 @@ impl InstanceEntry {
                     && b[4] <= 1
                     && rows > 0
                     && columns > 0
-                    && frames > 0;
+                    && frames > 0
+                    && addressable
+                    && first_slice.checked_add(frames).is_some();
                 if !valid {
                     return Err(Error::Corrupt("pixel layout of an instance"));
                 }
@@ -173,16 +189,28 @@ impl InstanceEntry {
                     2 => BitConvention::Irregular,
                     _ => return Err(Error::Corrupt("bit convention of an instance")),
                 };
-                InstanceKind::Coded {
+                let meta_offset = r.u64()?;
+                let prefix = r.u64()?;
+                let suffix = r.u64()?;
+                let trailing = r.u32()?;
+                let kind = InstanceKind::Coded {
                     stack,
                     first_slice,
                     layout,
                     convention,
-                    meta_offset: r.u64()?,
-                    prefix: r.u64()?,
-                    suffix: r.u64()?,
-                    trailing: r.u32()?,
+                    meta_offset,
+                    prefix,
+                    suffix,
+                    trailing,
+                };
+                let entry = Self { name, size, sha256, kind };
+                let Some(mlen) = entry.meta_len() else {
+                    return Err(Error::Corrupt("metadata length overflow"));
+                };
+                if meta_offset.checked_add(mlen).is_none() {
+                    return Err(Error::Corrupt("metadata offset overflow"));
                 }
+                return Ok(entry);
             }
             _ => return Err(Error::Corrupt("instance kind")),
         };
@@ -202,7 +230,16 @@ pub struct Archive<'a> {
 
 fn section(bytes: &[u8], (offset, length): (u64, u64)) -> Result<&[u8], Error> {
     let end = offset.checked_add(length).ok_or(Error::Corrupt("section bounds"))?;
-    bytes.get(offset as usize..end as usize).ok_or(Error::Corrupt("section outside the archive"))
+    let start = usize::try_from(offset).map_err(|_| Error::Corrupt("section outside the archive"))?;
+    let end = usize::try_from(end).map_err(|_| Error::Corrupt("section outside the archive"))?;
+    bytes.get(start..end).ok_or(Error::Corrupt("section outside the archive"))
+}
+
+fn split_prefix<'a>(slice: &mut &'a [u8], len: u64) -> Result<&'a [u8], Error> {
+    let n = usize::try_from(len).map_err(|_| Error::Corrupt("metadata slice bounds"))?;
+    let (head, tail) = slice.split_at_checked(n).ok_or(Error::Corrupt("metadata slice bounds"))?;
+    *slice = tail;
+    Ok(head)
 }
 
 impl<'a> Archive<'a> {
@@ -317,7 +354,11 @@ impl<'a> Archive<'a> {
         if frame.is_empty() {
             return Ok(Vec::new());
         }
-        let expected: u64 = self.instances.iter().map(InstanceEntry::meta_len).sum();
+        let expected: u64 = self
+            .instances
+            .iter()
+            .try_fold(0u64, |acc, e| acc.checked_add(e.meta_len()?))
+            .ok_or(Error::Corrupt("metadata size"))?;
         if expected > MAX_METADATA as u64 {
             return Err(Error::Corrupt("metadata size"));
         }
@@ -423,13 +464,28 @@ impl<'a> Archive<'a> {
                 if range.len() != layout.frames as usize || range.end > volume.depth() {
                     return Err(Error::Corrupt("instance slices outside its stack"));
                 }
-                let values = volume.samples()[range.start * frame..range.end * frame].to_vec();
-                let m = section(metadata, (*meta_offset, entry.meta_len()))?;
-                let (pre, rest) = m.split_at(*prefix as usize);
-                let (suf, rest) = rest.split_at(*suffix as usize);
-                let (trail, irr) = rest.split_at(*trailing as usize);
-                let irregular = (*convention == BitConvention::Irregular)
-                    .then(|| irr.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect());
+                let start = range.start.checked_mul(frame).ok_or(Error::Corrupt("instance slice bounds"))?;
+                let end = range.end.checked_mul(frame).ok_or(Error::Corrupt("instance slice bounds"))?;
+                let values = volume
+                    .samples()
+                    .get(start..end)
+                    .ok_or(Error::Corrupt("instance slices outside its stack"))?
+                    .to_vec();
+                let meta_len = entry.meta_len().ok_or(Error::Corrupt("metadata length"))?;
+                let mut rest = section(metadata, (*meta_offset, meta_len))?;
+                let pre = split_prefix(&mut rest, *prefix)?;
+                let suf = split_prefix(&mut rest, *suffix)?;
+                let trail = split_prefix(&mut rest, u64::from(*trailing))?;
+                let irr = rest;
+                let irregular = if *convention == BitConvention::Irregular {
+                    let expected_bytes = layout.samples().checked_mul(2).ok_or(Error::Corrupt("irregular plane"))?;
+                    if irr.len() != expected_bytes {
+                        return Err(Error::Corrupt("irregular plane length"));
+                    }
+                    Some(irr.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
+                } else {
+                    None
+                };
                 let samples = Samples { values, convention: *convention, irregular, trailing: trail.to_vec() };
                 let (lo, hi) = layout.value_range();
                 if samples.values.iter().any(|v| *v < lo || *v > hi) {
