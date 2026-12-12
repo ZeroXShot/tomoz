@@ -5,7 +5,7 @@ use tomoz_entropy::{Decoder, Encoder};
 use tomoz_nn::Scratch;
 
 use crate::Error;
-use crate::context::{Plane, RowContext, head, near, row_context};
+use crate::context::{Plane, RowBatch, RowContext, head, near, pixel_context, row_context};
 use crate::model::{Model, ModelKind, ModelSet, OUTPUTS};
 use crate::residual::{self, CoderState, Prediction};
 
@@ -31,6 +31,8 @@ struct Work {
     ctx: RowContext,
     scratch: Scratch,
     out: Vec<i32>,
+    single_in: Vec<i8>,
+    single_out: [i32; OUTPUTS],
 }
 
 /// What a tile pass does with each sample.
@@ -147,9 +149,9 @@ fn run<P: Pass>(
     mut sink: impl FnMut(i32),
 ) -> Result<(), Error> {
     let (w, h) = (geom.width, geom.height);
-    let mut cur = Plane::new(w, h);
-    let mut p1 = Plane::new(w, h);
-    let mut p2 = Plane::new(w, h);
+    let mut cur = Plane::try_new(w, h)?;
+    let mut p1 = Plane::try_new(w, h)?;
+    let mut p2 = Plane::try_new(w, h)?;
     let mut state_2d = CoderState::new(models.two_d.priors());
     let mut state_3d = CoderState::new(models.three_d.priors());
     let mut work = Work::default();
@@ -163,21 +165,33 @@ fn run<P: Pass>(
         let three_d = kind == ModelKind::ThreeD;
         let net = model.network();
         let stride = net.input_stride();
+        if work.single_in.len() != stride {
+            work.single_in.clear();
+            work.single_in.resize(stride, 0);
+        }
         let out_shift = model.out_shift();
         cur.begin(t0);
         for y in 0..h {
             cur.begin_row(y, t0);
             let prev = (z > 0).then_some((&p1, if z >= 2 { &p2 } else { &p1 }));
-            row_context(kind, &cur, prev, y, stride, &mut work.ctx);
-            work.out.clear();
-            work.out.resize(w * OUTPUTS, 0);
-            net.forward(&work.ctx.inputs, w, &mut work.scratch, &mut work.out);
+            let (batch, count) = row_context(kind, &cur, prev, y, stride, &mut work.ctx)?;
+            if count > 0 {
+                let out_len = count.checked_mul(OUTPUTS).ok_or(Error::TooLarge(usize::MAX))?;
+                if work.out.len() < out_len {
+                    work.out.clear();
+                    work.out.try_reserve_exact(out_len).map_err(|_| Error::TooLarge(out_len))?;
+                    work.out.resize(out_len, 0);
+                }
+                net.forward(&work.ctx.inputs, count, &mut work.scratch, &mut work.out[..out_len]);
+            }
+            let mut nf_idx = 0usize;
             let mut previous_was_flat = false;
             for x in 0..w {
                 let (yi, xi) = (y as isize, x as isize);
                 let west = cur.at(yi, xi - 1);
                 let ww = cur.at(yi, xi - 2);
-                if work.ctx.flat[x] == west && (three_d || ww == west) {
+                let flat_val = work.ctx.flat[x];
+                if flat_val >= 0 && flat_val == west && (three_d || ww == west) {
                     let ctx = residual::flat_context(three_d, previous_was_flat);
                     if pass.flat(state, ctx, z, y, x, west) {
                         cur.set(y, x, west);
@@ -186,11 +200,27 @@ fn run<P: Pass>(
                         continue;
                     }
                 }
+                let (inv, pred_out): (i32, &[i32]) = match batch {
+                    RowBatch::Range(lo, hi) if x >= lo && x < hi => {
+                        let slot = x - lo;
+                        (work.ctx.inv[x], &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS])
+                    }
+                    RowBatch::Sparse if flat_val < 0 => {
+                        let slot = nf_idx;
+                        nf_idx += 1;
+                        (work.ctx.inv[x], &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS])
+                    }
+                    _ => {
+                        let inv =
+                            pixel_context(kind, &cur, prev, (y, x), work.ctx.r[x], work.ctx.a4[x], &mut work.single_in);
+                        net.forward(&work.single_in, 1, &mut work.scratch, &mut work.single_out);
+                        (inv, &work.single_out)
+                    }
+                };
                 previous_was_flat = false;
                 let r = work.ctx.r[x];
-                let nr = near([west, ww, cur.at(yi, xi - 3)], r, work.ctx.inv[x]);
-                let (mu16, log_scale8) =
-                    head(&work.out[x * OUTPUTS..(x + 1) * OUTPUTS], r, work.ctx.a4[x], nr, out_shift, max_value);
+                let nr = near([west, ww, cur.at(yi, xi - 3)], r, inv);
+                let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
                 let v = pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?;
                 cur.set(y, x, v);
                 sink(v);
@@ -205,12 +235,11 @@ fn run<P: Pass>(
 }
 
 /// Encodes the samples of a tile (raster order, values in `0..=max_value`).
-pub(crate) fn encode(tile: &[i32], geom: TileGeom, models: &ModelSet, max_value: i64) -> Vec<u8> {
+pub(crate) fn encode(tile: &[i32], geom: TileGeom, models: &ModelSet, max_value: i64) -> Result<Vec<u8>, Error> {
     debug_assert_eq!(tile.len(), geom.samples());
     let mut pass = EncodePass { enc: Encoder::with_capacity(geom.samples()), tile, geom };
-    // Encoding cannot fail: every value is in range by construction.
-    let _ = run(&mut pass, geom, models, max_value, |_| {});
-    pass.enc.finish()
+    run(&mut pass, geom, models, max_value, |_| {})?;
+    Ok(pass.enc.finish())
 }
 
 /// Decodes a tile into `out` (raster order).

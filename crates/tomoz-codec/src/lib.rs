@@ -108,7 +108,7 @@ impl EncodeOptions {
 pub struct DecodeOptions<'a> {
     /// Where models named by the container are looked up.
     pub registry: &'a dyn ModelRegistry,
-    /// Largest volume, in samples, the decoder accepts (default 2³⁴). The
+    /// Largest volume, in samples, the decoder accepts (default 2³⁰). The
     /// samples are held as `i32`, so callers decoding untrusted containers
     /// should set a limit that fits their memory: a few bytes of container
     /// can describe a large constant volume.
@@ -151,18 +151,16 @@ fn extract(samples: &[i32], height: usize, width: usize, g: TileGeom) -> Vec<i32
 
 fn crc_of_samples(samples: &[i32], mapping: &Mapping) -> u32 {
     let mut crc = 0u32;
+    let mut buf = [0u8; 8192];
     for chunk in samples.chunks(4096) {
-        let bytes: Vec<u8> = chunk
-            .iter()
-            .flat_map(|&v| {
-                let original = match &mapping.table {
-                    None => v + mapping.offset,
-                    Some(t) => t[v as usize] + mapping.offset,
-                };
-                (original as u16).to_le_bytes()
-            })
-            .collect();
-        crc = crc32c::crc32c_append(crc, &bytes);
+        for (dst, &v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+            let original = match &mapping.table {
+                None => v + mapping.offset,
+                Some(t) => t[v as usize] + mapping.offset,
+            };
+            *dst = (original as u16).to_le_bytes();
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..chunk.len() * 2]);
     }
     crc
 }
@@ -218,14 +216,16 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
     let mapped = mapping.map(volume.samples());
     let max_value = i64::from(mapping.max_mapped);
     let layout = tiles(d, h, usize::from(options.slab), usize::from(options.stripe));
-    let streams = map_tiles(layout.len(), options.threads, |i| {
+    let streams = map_tiles(layout.len(), options.threads, |i| -> Result<(Vec<u8>, u32), Error> {
         let (z0, y0, depth, height) = layout[i];
         let geom = TileGeom { z0, y0, depth, height, width: w };
         let region = extract(&mapped, h, w, geom);
-        let stream = tile::encode(&region, geom, &options.models, max_value);
+        let stream = tile::encode(&region, geom, &options.models, max_value)?;
         let samples_crc = crc_of_samples(&region, &mapping);
-        (stream, samples_crc)
-    });
+        Ok((stream, samples_crc))
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     let mut entries = Vec::with_capacity(streams.len());
     let mut offset = 0u64;
     for (stream, samples_crc) in &streams {
@@ -329,6 +329,12 @@ impl Prepared<'_> {
         let first = slabs.start * stripes;
         let count = (slabs.end - slabs.start) * stripes;
         let max_value = i64::from(self.header.max_mapped);
+        let z_first = slabs.start * slab;
+        let z_end = (slabs.end * slab).min(self.header.depth as usize);
+        let n = (z_end - z_first).checked_mul(h).and_then(|v| v.checked_mul(w)).ok_or(Error::TooLarge(usize::MAX))?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(n).map_err(|_| Error::TooLarge(n))?;
+        samples.resize(n, 0);
         let decoded = map_tiles(count, threads, |k| -> Result<Vec<i32>, Error> {
             let i = first + k;
             let entry = self.header.tiles[i];
@@ -345,12 +351,6 @@ impl Prepared<'_> {
             }
             Ok(out)
         });
-        let z_first = slabs.start * slab;
-        let z_end = (slabs.end * slab).min(self.header.depth as usize);
-        let n = (z_end - z_first) * h * w;
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(n).map_err(|_| Error::TooLarge(n))?;
-        samples.resize(n, 0);
         for (k, tile) in decoded.into_iter().enumerate() {
             let tile = tile?;
             let (z0, y0, _, height) = self.layout[first + k];

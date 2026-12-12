@@ -3,6 +3,7 @@
 //! This is the Rust twin of `lab/src/tomoz_lab/features.py`; both define the
 //! same integers and golden vectors check that they agree.
 
+use crate::Error;
 #[cfg(test)]
 use crate::math::pwl;
 use crate::math::{ilog2_8, median3};
@@ -36,9 +37,14 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
-    pub(crate) fn new(width: usize, height: usize) -> Self {
-        let stride = width + 2 * PAD;
-        Self { width, height, stride, data: vec![0; stride * (height + 2 * PAD)] }
+    pub(crate) fn try_new(width: usize, height: usize) -> Result<Self, Error> {
+        let stride = width.checked_add(2 * PAD).ok_or(Error::TooLarge(usize::MAX))?;
+        let rows = height.checked_add(2 * PAD).ok_or(Error::TooLarge(usize::MAX))?;
+        let len = stride.checked_mul(rows).ok_or(Error::TooLarge(usize::MAX))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| Error::TooLarge(len))?;
+        data.resize(len, 0);
+        Ok(Self { width, height, stride, data })
     }
 
     #[inline]
@@ -125,50 +131,105 @@ pub(crate) struct RowContext {
     /// neighbour (and, in 2-D, the one before) also equals `v`. `-1`
     /// otherwise (samples are never negative).
     pub flat: Vec<i32>,
+    /// Columns whose `flat[x] < 0` (cannot take the flat-region shortcut and
+    /// therefore always need the network prediction).
+    pub non_flat: Vec<u32>,
     stride: usize,
 }
 
 impl RowContext {
-    fn prepare(&mut self, width: usize, stride: usize) {
+    fn try_prepare(&mut self, width: usize, stride: usize) -> Result<(), Error> {
         if self.stride != stride || self.r.len() != width {
+            let in_len = width.checked_mul(stride).ok_or(Error::TooLarge(usize::MAX))?;
             // Padding lanes of the inputs are never written: start from zero.
             self.inputs.clear();
-            self.inputs.resize(width * stride, 0);
-            self.r.resize(width, 0);
-            self.a4.resize(width, 0);
-            self.inv.resize(width, 0);
-            self.inv_hi.resize(width, 0);
-            self.inv_lo.resize(width, 0);
+            self.inputs.try_reserve_exact(in_len).map_err(|_| Error::TooLarge(in_len))?;
+            self.inputs.resize(in_len, 0);
+            for buf in [&mut self.r, &mut self.a4, &mut self.inv, &mut self.flat] {
+                buf.clear();
+                buf.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
+                buf.resize(width, 0);
+            }
+            for buf in [&mut self.inv_hi, &mut self.inv_lo] {
+                buf.clear();
+                buf.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
+                buf.resize(width, 0);
+            }
+            self.column.clear();
+            self.column.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
             self.column.resize(width, 0);
-            self.flat.resize(width, 0);
+            self.non_flat.clear();
+            self.non_flat.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
             self.stride = stride;
         }
+        Ok(())
     }
 }
 
-/// Quantises one neighbour column, `sign(d) * pwl((|d| * inv) >> 16)` with
-/// `d = v - r`, and spreads it into lane `k` of the network inputs.
+/// Which columns of a row have precomputed network inputs in `RowContext::inputs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowBatch {
+    /// Every column of the row is candidate-flat (`flat[x] >= 0`).
+    Empty,
+    /// Contiguous columns `lo..hi` are packed in `inputs[0..(hi - lo) * stride]`.
+    Range(usize, usize),
+    /// Sparse non-flat columns listed in `non_flat` are packed in
+    /// `inputs[0..non_flat.len() * stride]`.
+    Sparse,
+}
+
+/// Quantises one neighbour difference `(v - r) * inv >> 16`, companded to 8 bits.
+#[inline]
+fn quantize_one(v: i32, r: i32, hi: u32, lo: u32) -> i8 {
+    let d = v - r;
+    let a = d.unsigned_abs();
+    let m = (a * hi + ((a * lo) >> 16)) as i32;
+    let m = m.min(32 + ((m - 32) >> 2)).min(64 + ((m - 160) >> 5)).min(127);
+    (if d < 0 { -m } else { m }) as i8
+}
+
+/// Quantises one neighbour column over the contiguous range `lo..hi`,
+/// `sign(d) * pwl((|d| * inv) >> 16)` with `d = v - r`, and spreads it into
+/// lane `k` of the leading `hi - lo` rows of `ctx.inputs`.
 ///
 /// The product is formed from the 16-bit halves of `inv` so that every
 /// intermediate fits in 32 bits (`|d| < 2^16`), which lets the loop run on
 /// 32-bit SIMD lanes; the companding is the minimum of its three affine
 /// segments, which equals [`pwl`] because the curve is concave.
 #[inline]
-fn quantize_column(values: &[i32], ctx: &mut RowContext, stride: usize, k: usize) {
-    for ((((q, &v), &r), &hi), &lo) in ctx.column.iter_mut().zip(values).zip(&ctx.r).zip(&ctx.inv_hi).zip(&ctx.inv_lo) {
-        let d = v - r;
-        let a = d.unsigned_abs();
-        let m = (a * hi + ((a * lo) >> 16)) as i32;
-        let m = m.min(32 + ((m - 32) >> 2)).min(64 + ((m - 160) >> 5)).min(127);
-        *q = (if d < 0 { -m } else { m }) as i8;
+fn quantize_column_range(values: &[i32], ctx: &mut RowContext, lo: usize, hi: usize, stride: usize, k: usize) {
+    let span = hi - lo;
+    for ((((q, &v), &r), &hi_w), &lo_w) in ctx.column[..span]
+        .iter_mut()
+        .zip(&values[lo..hi])
+        .zip(&ctx.r[lo..hi])
+        .zip(&ctx.inv_hi[lo..hi])
+        .zip(&ctx.inv_lo[lo..hi])
+    {
+        *q = quantize_one(v, r, hi_w, lo_w);
     }
     assert!(k < stride);
-    for (row, &q) in ctx.inputs.chunks_exact_mut(stride).zip(&ctx.column) {
+    for (row, &q) in ctx.inputs[..span * stride].chunks_exact_mut(stride).zip(&ctx.column[..span]) {
         row[k] = q;
     }
 }
 
-/// Computes the far context of row `y` of `cur`.
+/// Quantises one neighbour column only for the non-flat columns listed in
+/// `ctx.non_flat`, packing them into the leading `non_flat.len()` rows of
+/// `ctx.inputs`.
+#[inline]
+fn quantize_column_sparse(values: &[i32], ctx: &mut RowContext, stride: usize, k: usize) {
+    assert!(k < stride);
+    let nf = ctx.non_flat.len();
+    for (row, &xu) in ctx.inputs[..nf * stride].chunks_exact_mut(stride).zip(&ctx.non_flat) {
+        let x = xu as usize;
+        row[k] = quantize_one(values[x], ctx.r[x], ctx.inv_hi[x], ctx.inv_lo[x]);
+    }
+}
+
+/// Computes the far context of row `y` of `cur`, skipping candidate-flat rows
+/// and margins while keeping dense interiors contiguous for SIMD quantisation
+/// and batched network evaluation.
 pub(crate) fn row_context(
     kind: ModelKind,
     cur: &Plane,
@@ -176,9 +237,9 @@ pub(crate) fn row_context(
     y: usize,
     stride: usize,
     out: &mut RowContext,
-) {
+) -> Result<(RowBatch, usize), Error> {
     let w = cur.width;
-    out.prepare(w, stride);
+    out.try_prepare(w, stride)?;
     let y = y as isize;
     let c = |dy: isize, dx: isize| cur.row_slice(y + dy, dx);
     let (n, nn, nw, ne) = (c(-1, 0), c(-2, 0), c(-1, -1), c(-1, 1));
@@ -201,31 +262,111 @@ pub(crate) fn row_context(
             out.flat[x] = if n == nw && n == ne { n } else { -1 };
         }
     }
-    for x in 0..w {
-        let inv = (1 << 22) / out.a4[x];
-        out.inv[x] = inv;
-        out.inv_hi[x] = (inv >> 16) as u32;
-        out.inv_lo[x] = (inv & 0xFFFF) as u32;
+    let Some(lo) = out.flat.iter().position(|&f| f < 0) else {
+        return Ok((RowBatch::Empty, 0));
+    };
+    let hi = out.flat.iter().rposition(|&f| f < 0).map_or(lo, |i| i + 1);
+    let span = hi - lo;
+    let nf = out.flat[lo..hi].iter().filter(|&&f| f < 0).count();
+    if nf * 4 >= span * 3 {
+        for x in lo..hi {
+            let inv = (1 << 22) / out.a4[x];
+            out.inv[x] = inv;
+            out.inv_hi[x] = (inv >> 16) as u32;
+            out.inv_lo[x] = (inv & 0xFFFF) as u32;
+        }
+        let mut k = 0;
+        for &(dy, dx) in &FAR_2D {
+            quantize_column_range(c(dy, dx), out, lo, hi, stride, k);
+            k += 1;
+        }
+        if let Some((p1, p2)) = prev {
+            for &(dy, dx) in &FAR_P1 {
+                quantize_column_range(p1.row_slice(y + dy, dx), out, lo, hi, stride, k);
+                k += 1;
+            }
+            for &(dy, dx) in &FAR_P2 {
+                quantize_column_range(p2.row_slice(y + dy, dx), out, lo, hi, stride, k);
+                k += 1;
+            }
+        }
+        assert!(k < stride);
+        for (row, &a4) in out.inputs[..span * stride].chunks_exact_mut(stride).zip(&out.a4[lo..hi]) {
+            row[k] = (ilog2_8(a4 as u64) - 16).clamp(-127, 127) as i8;
+        }
+        Ok((RowBatch::Range(lo, hi), span))
+    } else {
+        out.non_flat.clear();
+        for (offset, &f) in out.flat[lo..hi].iter().enumerate() {
+            if f < 0 {
+                let x = lo + offset;
+                out.non_flat.push(x as u32);
+                let inv = (1 << 22) / out.a4[x];
+                out.inv[x] = inv;
+                out.inv_hi[x] = (inv >> 16) as u32;
+                out.inv_lo[x] = (inv & 0xFFFF) as u32;
+            }
+        }
+        let mut k = 0;
+        for &(dy, dx) in &FAR_2D {
+            quantize_column_sparse(c(dy, dx), out, stride, k);
+            k += 1;
+        }
+        if let Some((p1, p2)) = prev {
+            for &(dy, dx) in &FAR_P1 {
+                quantize_column_sparse(p1.row_slice(y + dy, dx), out, stride, k);
+                k += 1;
+            }
+            for &(dy, dx) in &FAR_P2 {
+                quantize_column_sparse(p2.row_slice(y + dy, dx), out, stride, k);
+                k += 1;
+            }
+        }
+        assert!(k < stride);
+        for (row, &xu) in out.inputs[..nf * stride].chunks_exact_mut(stride).zip(&out.non_flat) {
+            let a4 = out.a4[xu as usize];
+            row[k] = (ilog2_8(a4 as u64) - 16).clamp(-127, 127) as i8;
+        }
+        Ok((RowBatch::Sparse, nf))
     }
+}
+
+/// Computes the network inputs for a single candidate-flat pixel `(y, x)` that
+/// ended up needing a prediction (flat-region boundary or escape). Returns
+/// `inv = 2^22 / a4`.
+#[inline]
+pub(crate) fn pixel_context(
+    kind: ModelKind,
+    cur: &Plane,
+    prev: Option<(&Plane, &Plane)>,
+    (y, x): (usize, usize),
+    r: i32,
+    a4: i32,
+    out: &mut [i8],
+) -> i32 {
+    let inv = (1 << 22) / a4;
+    let hi = (inv >> 16) as u32;
+    let lo = (inv & 0xFFFF) as u32;
+    let (yi, xi) = (y as isize, x as isize);
     let mut k = 0;
     for &(dy, dx) in &FAR_2D {
-        quantize_column(c(dy, dx), out, stride, k);
+        out[k] = quantize_one(cur.at(yi + dy, xi + dx), r, hi, lo);
         k += 1;
     }
-    if let Some((p1, p2)) = prev {
+    if kind == ModelKind::ThreeD
+        && let Some((p1, p2)) = prev
+    {
         for &(dy, dx) in &FAR_P1 {
-            quantize_column(p1.row_slice(y + dy, dx), out, stride, k);
+            out[k] = quantize_one(p1.at(yi + dy, xi + dx), r, hi, lo);
             k += 1;
         }
         for &(dy, dx) in &FAR_P2 {
-            quantize_column(p2.row_slice(y + dy, dx), out, stride, k);
+            out[k] = quantize_one(p2.at(yi + dy, xi + dx), r, hi, lo);
             k += 1;
         }
     }
-    assert!(k < stride);
-    for (row, &a4) in out.inputs.chunks_exact_mut(stride).zip(&out.a4) {
-        row[k] = (ilog2_8(a4 as u64) - 16).clamp(-127, 127) as i8;
-    }
+    out[k] = (ilog2_8(a4 as u64) - 16).clamp(-127, 127) as i8;
+    inv
 }
 
 /// Left neighbours relative to `r` in units of A/256, within ±4096.

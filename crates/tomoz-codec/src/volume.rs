@@ -126,9 +126,12 @@ impl Volume {
     #[must_use]
     pub fn sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
+        let mut buf = [0u8; 8192];
         for chunk in self.samples.chunks(4096) {
-            let bytes: Vec<u8> = chunk.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect();
-            h.update(&bytes);
+            for (dst, &v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                *dst = (v as u16).to_le_bytes();
+            }
+            h.update(&buf[..chunk.len() * 2]);
         }
         h.finalize().into()
     }
