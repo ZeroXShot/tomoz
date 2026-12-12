@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 use tomoz_codec::{EncodeOptions, Volume};
-use tomoz_dicom::{DatasetEncoding, ParsedFile, PixelLayout, Samples};
+use tomoz_dicom::{DatasetEncoding, LayoutError, ParsedFile, PixelLayout};
 
 use crate::format::{FIXED, InstanceEntry, InstanceKind};
 use crate::{Error, MAGIC, VERSION};
@@ -66,11 +66,13 @@ pub struct PackReport {
     pub stored_bytes: u64,
 }
 
-/// A codable instance waiting for its stack.
+/// A codable instance waiting for its stack (pixel bytes are extracted
+/// one stack at a time so all stacks' `Vec<i32>` samples are never resident
+/// simultaneously).
 struct Codable {
     index: usize,
     layout: PixelLayout,
-    samples: Samples,
+    pixel: std::ops::Range<usize>,
     prefix: std::ops::Range<usize>,
     suffix: std::ops::Range<usize>,
     order: (i64, i64, String),
@@ -94,7 +96,7 @@ struct StackKey {
     multiframe: Option<usize>,
 }
 
-fn classify(bytes: &[u8]) -> Result<(ParsedFile, PixelLayout, Samples), StoredReason> {
+fn classify(bytes: &[u8]) -> Result<(ParsedFile, PixelLayout), StoredReason> {
     let parsed = tomoz_dicom::parse(bytes).map_err(|e| StoredReason::Unparsable(e.to_string()))?;
     if parsed.encoding == DatasetEncoding::Deflated {
         return Err(StoredReason::Deflated);
@@ -108,9 +110,12 @@ fn classify(bytes: &[u8]) -> Result<(ParsedFile, PixelLayout, Samples), StoredRe
     }
     let layout = PixelLayout::from_attributes(&parsed.attributes, parsed.encoding)
         .map_err(|e| StoredReason::Layout(e.to_string()))?;
-    let samples =
-        layout.extract(&bytes[span.value_start..span.value_end]).map_err(|e| StoredReason::Layout(e.to_string()))?;
-    Ok((parsed, layout, samples))
+    let expected = layout.byte_len();
+    let actual = span.value_end - span.value_start;
+    if actual < expected {
+        return Err(StoredReason::Layout(LayoutError::Length { expected, actual }.to_string()));
+    }
+    Ok((parsed, layout))
 }
 
 /// Position of a slice along its normal, in 1/10000 mm, if known.
@@ -137,7 +142,7 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
         report.input_bytes += bytes.len() as u64;
         let sha256: [u8; 32] = Sha256::digest(bytes).into();
         match classify(bytes) {
-            Ok((parsed, layout, samples)) => {
+            Ok((parsed, layout)) => {
                 let span = parsed.pixel.expect("classified files have pixel data");
                 let a = &parsed.attributes;
                 let pos = slice_position(&parsed);
@@ -168,7 +173,7 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
                 groups.entry(key).or_default().push(Codable {
                     index,
                     layout,
-                    samples,
+                    pixel: span.value_start..span.value_end,
                     prefix: 0..span.value_start,
                     suffix: span.value_end..bytes.len(),
                     order,
@@ -203,13 +208,14 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
         let stack = u32::try_from(stacks.len()).map_err(|_| Error::TooLarge("stacks"))?;
         let mut slice = 0u32;
         for m in &members {
-            values.extend_from_slice(&m.samples.values);
             let bytes = files[m.index].1;
+            let samples = m.layout.extract(&bytes[m.pixel.clone()]).expect("classified pixel data length checked");
+            values.extend_from_slice(&samples.values);
             let meta_offset = metadata.len() as u64;
             metadata.extend_from_slice(&bytes[m.prefix.clone()]);
             metadata.extend_from_slice(&bytes[m.suffix.clone()]);
-            metadata.extend_from_slice(&m.samples.trailing);
-            if let Some(plane) = &m.samples.irregular {
+            metadata.extend_from_slice(&samples.trailing);
+            if let Some(plane) = &samples.irregular {
                 for v in plane {
                     metadata.extend_from_slice(&v.to_le_bytes());
                 }
@@ -219,11 +225,11 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
                 stack,
                 first_slice: slice,
                 layout: m.layout,
-                convention: m.samples.convention,
+                convention: samples.convention,
                 meta_offset,
                 prefix: m.prefix.len() as u64,
                 suffix: m.suffix.len() as u64,
-                trailing: u32::try_from(m.samples.trailing.len()).map_err(|_| Error::TooLarge("trailing bytes"))?,
+                trailing: u32::try_from(samples.trailing.len()).map_err(|_| Error::TooLarge("trailing bytes"))?,
             };
             slice += m.layout.frames;
             report.coded += 1;
