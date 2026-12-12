@@ -22,13 +22,15 @@ thread_local! {
     static MODELS: ModelSet = ModelSet::builtin();
 }
 
+/// Largest volume decoded in WebAssembly: 128 million samples (512 MiB as
+/// `i32`), keeping allocations well inside a 32-bit WebAssembly address space.
+const MAX_WASM_SAMPLES: u64 = 1 << 27;
+
 /// Hands a byte buffer to the host; it must be released with [`tomoz_free`].
-fn give(mut v: Vec<u8>) -> *mut u8 {
-    v.shrink_to_fit();
-    RESULT_LEN.with(|l| *l.borrow_mut() = v.len());
-    let p = v.as_mut_ptr();
-    std::mem::forget(v);
-    p
+fn give(v: Vec<u8>) -> *mut u8 {
+    let boxed: Box<[u8]> = v.into_boxed_slice();
+    RESULT_LEN.with(|l| *l.borrow_mut() = boxed.len());
+    Box::into_raw(boxed).cast::<u8>()
 }
 
 fn fail(message: impl std::fmt::Display) -> *mut u8 {
@@ -40,10 +42,8 @@ fn fail(message: impl std::fmt::Display) -> *mut u8 {
 /// Allocates `len` bytes for the host to fill.
 #[unsafe(no_mangle)]
 pub extern "C" fn tomoz_alloc(len: usize) -> *mut u8 {
-    let mut v = vec![0u8; len];
-    let p = v.as_mut_ptr();
-    std::mem::forget(v);
-    p
+    let boxed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+    Box::into_raw(boxed).cast::<u8>()
 }
 
 /// Frees a buffer from [`tomoz_alloc`] or a result.
@@ -55,9 +55,9 @@ pub extern "C" fn tomoz_alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tomoz_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
-        // SAFETY: guaranteed by the caller; results are exactly `len` long
-        // (shrunk before being handed out).
-        drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
+        // SAFETY: guaranteed by the caller; `tomoz_alloc` and `give` both hand
+        // out a `Box<[u8]>` whose exact allocation length is `len`.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
     }
 }
 
@@ -116,7 +116,8 @@ pub unsafe extern "C" fn tomoz_decode(ptr: *const u8, len: usize, z0: u32, z1: u
     // SAFETY: guaranteed by the caller.
     let data = unsafe { input(ptr, len) };
     MODELS.with(|models| {
-        let options = DecodeOptions::with_registry(models);
+        let mut options = DecodeOptions::with_registry(models);
+        options.max_samples = MAX_WASM_SAMPLES;
         let result = if z1 == 0 {
             tomoz_codec::decode(data, &options)
         } else {
