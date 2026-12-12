@@ -100,7 +100,19 @@ impl<const N: usize> Cdf<N> {
         if i >= N {
             return PROB_ONE;
         }
-        i as u32 + ((u32::from(self.f[i]) * (PROB_ONE - N as u32)) >> PROB_BITS)
+        self.boundary_lt_n(i)
+    }
+
+    /// Coding boundary for `i < N`, avoiding the `i >= N` check.
+    #[inline]
+    pub(crate) fn boundary_lt_n(&self, i: usize) -> u32 {
+        let v = u32::from(self.f[i]);
+        if N == 16 {
+            // Exact identity for N = 16: (v * 32752) >> 15 == v - ((v + 2047) >> 11).
+            i as u32 + v - ((v + 2047) >> 11)
+        } else {
+            i as u32 + ((v * (PROB_ONE - N as u32)) >> PROB_BITS)
+        }
     }
 
     /// Moves the distribution towards `symbol`.
@@ -108,12 +120,14 @@ impl<const N: usize> Cdf<N> {
     pub fn update(&mut self, symbol: usize) {
         let rate = Self::RATE0 + u32::from(self.count >= 16) + u32::from(self.count >= 32);
         self.count = self.count.saturating_add(1).min(32);
-        // Branch-free so that the loop vectorises.
-        for (i, f) in self.f.iter_mut().enumerate().skip(1) {
-            let v = u32::from(*f);
-            let up = v + ((PROB_ONE - v) >> rate);
+        // `f[0]` is always zero and `0 > symbol` is always false, so updating
+        // all `N` entries in `u16` keeps `f[0] == 0` while letting `N = 16`
+        // vectorise into two 8-lane SIMD ops with no scalar tail.
+        for (i, f) in self.f.iter_mut().enumerate() {
+            let v = *f;
+            let up = v + ((PROB_ONE as u16 - v) >> rate);
             let down = v - (v >> rate);
-            *f = if i > symbol { up } else { down } as u16;
+            *f = if i > symbol { up } else { down };
         }
     }
 }

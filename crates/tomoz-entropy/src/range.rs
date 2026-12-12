@@ -104,19 +104,16 @@ impl Encoder {
     fn shift_low(&mut self) {
         if (self.low as u32) < 0xFF00_0000 || (self.low >> 32) != 0 {
             let carry = (self.low >> 32) as u8;
-            let mut byte = self.cache;
-            loop {
-                if self.skip_first {
-                    self.skip_first = false;
-                } else {
-                    self.out.push(byte.wrapping_add(carry));
-                }
-                byte = 0xFF;
-                self.pending -= 1;
-                if self.pending == 0 {
-                    break;
-                }
+            if self.skip_first {
+                self.skip_first = false;
+            } else {
+                self.out.push(self.cache.wrapping_add(carry));
             }
+            if self.pending > 1 {
+                let fill = 0xFFu8.wrapping_add(carry);
+                self.out.resize(self.out.len() + (self.pending - 1) as usize, fill);
+            }
+            self.pending = 0;
             self.cache = (self.low >> 24) as u8;
         }
         self.pending += 1;
@@ -131,7 +128,9 @@ impl Encoder {
     #[inline]
     pub fn encode_symbol<const N: usize>(&mut self, model: &mut Cdf<N>, symbol: usize) {
         assert!(symbol < N, "symbol {symbol} out of range for a {N}-symbol model");
-        self.encode_interval(model.boundary(symbol), model.boundary(symbol + 1), PROB_BITS);
+        let lo = model.boundary_lt_n(symbol);
+        let hi = if symbol + 1 == N { PROB_ONE } else { model.boundary_lt_n(symbol + 1) };
+        self.encode_interval(lo, hi, PROB_BITS);
         model.update(symbol);
     }
 
@@ -155,11 +154,19 @@ impl Encoder {
     #[inline]
     pub fn encode_bypass(&mut self, value: u32, bits: u32) {
         assert!(bits <= 32, "at most 32 bypass bits per call");
-        let mut bits = bits;
-        while bits > 0 {
-            let n = bits.min(MAX_BYPASS);
-            bits -= n;
-            let v = (value >> bits) & ((1 << n) - 1);
+        if bits == 0 {
+            return;
+        }
+        if bits <= MAX_BYPASS {
+            let v = value & ((1 << bits) - 1);
+            self.encode_interval(v, v + 1, bits);
+            return;
+        }
+        let mut rem = bits;
+        while rem > 0 {
+            let n = rem.min(MAX_BYPASS);
+            rem -= n;
+            let v = (value >> rem) & ((1 << n) - 1);
             self.encode_interval(v, v + 1, n);
         }
     }
@@ -219,16 +226,24 @@ impl<'a> Decoder<'a> {
     #[inline]
     pub fn decode_symbol<const N: usize>(&mut self, model: &mut Cdf<N>) -> usize {
         let r = self.range >> PROB_BITS;
+        let code = self.code;
         let mut symbol = 0;
-        let mut lo = 0;
-        let mut hi = model.boundary(1);
-        while symbol + 1 < N && r * hi <= self.code {
+        let mut lo_r = 0u32;
+        let mut hi_r = r * model.boundary_lt_n(1);
+        while hi_r <= code {
             symbol += 1;
-            lo = hi;
-            hi = model.boundary(symbol + 1);
+            lo_r = hi_r;
+            if symbol + 1 == N {
+                self.code = code - lo_r;
+                self.range -= lo_r;
+                self.normalize();
+                model.update(symbol);
+                return symbol;
+            }
+            hi_r = r * model.boundary_lt_n(symbol + 1);
         }
-        self.code -= r * lo;
-        self.range = if symbol + 1 == N { self.range - r * lo } else { r * (hi - lo) };
+        self.code = code - lo_r;
+        self.range = hi_r - lo_r;
         self.normalize();
         model.update(symbol);
         symbol
@@ -258,17 +273,30 @@ impl<'a> Decoder<'a> {
     #[inline]
     pub fn decode_bypass(&mut self, bits: u32) -> u32 {
         assert!(bits <= 32, "at most 32 bypass bits per call");
-        let mut bits = bits;
+        if bits == 0 {
+            return 0;
+        }
+        if bits <= MAX_BYPASS {
+            let r = self.range >> bits;
+            let mask = (1 << bits) - 1;
+            let v = (self.code / r).min(mask);
+            self.code -= r * v;
+            self.range = if v == mask { self.range - r * v } else { r };
+            self.normalize();
+            return v;
+        }
+        let mut rem = bits;
         let mut value = 0u32;
-        while bits > 0 {
-            let n = bits.min(MAX_BYPASS);
-            bits -= n;
+        while rem > 0 {
+            let n = rem.min(MAX_BYPASS);
+            rem -= n;
             let r = self.range >> n;
             // A corrupt stream can put the code beyond the range; clamp
             // instead of failing, `finish` reports the corruption.
-            let v = (self.code / r).min((1 << n) - 1);
+            let mask = (1 << n) - 1;
+            let v = (self.code / r).min(mask);
             self.code -= r * v;
-            self.range = if v == (1 << n) - 1 { self.range - r * v } else { r };
+            self.range = if v == mask { self.range - r * v } else { r };
             self.normalize();
             value = (value << n) | v;
         }
