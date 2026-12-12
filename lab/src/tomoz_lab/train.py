@@ -126,6 +126,8 @@ def train(train_set: Samples, val_set: Samples, n_in: int, cfg: TrainConfig) -> 
         opt = torch.optim.Adam(net.parameters(), lr=lr)
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
         t0 = time.time()
+        best_val = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
         for step in range(steps):
             idx = rng.integers(0, len(train_set), cfg.batch)
             q, near, r, a4, x, mx = _tensors(train_set, idx)
@@ -136,14 +138,28 @@ def train(train_set: Samples, val_set: Samples, n_in: int, cfg: TrainConfig) -> 
             opt.step()
             sched.step()
             if step % cfg.log_every == 0 or step + 1 == steps:
+                val_bits = evaluate_float(net, val_set) if len(val_set) > 0 else float(loss.detach())
+                if val_bits < best_val:
+                    best_val = val_bits
+                    best_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
                 entry = {
                     "phase": phase,
                     "step": step,
                     "bits": float(loss.detach()),
+                    "val_bits": round(val_bits, 5),
                     "seconds": round(time.time() - t0, 1),
                 }
                 cfg.history.append(entry)
-                log.info("%s step %d: %.4f bits/sample (%.0fs)", phase, step, entry["bits"], entry["seconds"])
+                log.info(
+                    "%s step %d: train %.4f, val %.4f bits/sample (%.0fs)",
+                    phase,
+                    step,
+                    entry["bits"],
+                    val_bits,
+                    entry["seconds"],
+                )
+        if best_state is not None:
+            net.load_state_dict(best_state)
 
     run(cfg.float_steps, cfg.lr, "float")
     log.info("float validation: %.4f bits/sample", evaluate_float(net, val_set))

@@ -123,6 +123,11 @@ def bootstrap_ci(values: np.ndarray, reps: int = 10_000, seed: int = 0) -> tuple
     return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
+def _sample_bytes(row: dict[str, str]) -> int:
+    bits = row.get("bits_stored")
+    return 1 if bits and int(bits) <= 8 else 2
+
+
 def summarize(csv_path: Path) -> dict:
     with csv_path.open() as f:
         rows = list(csv.DictReader(f))
@@ -148,7 +153,10 @@ def summarize(csv_path: Path) -> dict:
                 continue
             bps = np.array([float(v[c]["bits_per_sample"]) for v in have])
             raw_mb = np.array(
-                [2 * int(v[c]["depth"]) * int(v[c]["height"]) * int(v[c]["width"]) / 1e6 for v in have]
+                [
+                    _sample_bytes(v[c]) * int(v[c]["depth"]) * int(v[c]["height"]) * int(v[c]["width"]) / 1e6
+                    for v in have
+                ]
             )
             enc = np.array([float(v[c]["encode_s"]) for v in have])
             dec = np.array([float(v[c]["decode_s"]) for v in have])
@@ -161,9 +169,10 @@ def summarize(csv_path: Path) -> dict:
                 paired = [v for v in have if "tomoz" in v]
                 ratio = np.array([float(v["tomoz"]["bytes"]) / float(v[c]["bytes"]) for v in paired])
                 saving = 100 * (1 - ratio)
-                lo, hi = bootstrap_ci(saving)
                 e["tomoz_saving_percent"] = round(float(saving.mean()), 2)
-                e["tomoz_saving_ci95"] = [round(lo, 2), round(hi, 2)]
+                if len(saving) >= 6:
+                    lo, hi = bootstrap_ci(saving)
+                    e["tomoz_saving_ci95"] = [round(lo, 2), round(hi, 2)]
                 e["tomoz_smaller_on"] = f"{int((ratio < 1).sum())}/{len(ratio)}"
             entry["codecs"][c] = e
         summary["groups"][g] = entry
@@ -202,16 +211,15 @@ def markdown(summary: dict) -> str:
         )
         lines.append("|---|---|---|---|---|---|---|")
         for c, e in sorted(entry["codecs"].items(), key=lambda kv: kv[1]["mean_bits_per_sample"]):
-            ci = e.get("tomoz_saving_ci95")
+            if "tomoz_saving_percent" in e:
+                ci = e.get("tomoz_saving_ci95")
+                ci_text = f"[{ci[0]:+.1f}, {ci[1]:+.1f}]" if ci else "– (n<6)"
+                saving_cols = f"{e['tomoz_saving_percent']:+.1f} % | {ci_text} | {e['tomoz_smaller_on']}"
+            else:
+                saving_cols = "– | – | –"
             lines.append(
-                f"| {c} | {e['mean_bits_per_sample']:.3f} | "
-                + (
-                    f"{e['tomoz_saving_percent']:+.1f} % | [{ci[0]:+.1f}, {ci[1]:+.1f}] | "
-                    f"{e['tomoz_smaller_on']}"
-                    if ci
-                    else "– | – | –"
-                )
-                + f" | {e['encode_mb_per_s']:.1f} | {e['decode_mb_per_s']:.1f} |"
+                f"| {c} | {e['mean_bits_per_sample']:.3f} | {saving_cols}"
+                f" | {e['encode_mb_per_s']:.1f} | {e['decode_mb_per_s']:.1f} |"
             )
         lines.append("")
     return "\n".join(lines)
