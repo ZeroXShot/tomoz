@@ -21,11 +21,21 @@ pub struct Nifti {
     big_endian: bool,
 }
 
+/// Upper bound on an uncompressed NIfTI file read from gzip (guards against
+/// gzip bombs).
+const MAX_NIFTI_BYTES: u64 = 4 << 30;
+
 /// Decompresses gzip input; returns other input unchanged.
 pub fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_end(&mut out).context("gzip")?;
+        flate2::read::MultiGzDecoder::new(&bytes[..])
+            .take(MAX_NIFTI_BYTES + 1)
+            .read_to_end(&mut out)
+            .context("gzip")?;
+        if out.len() as u64 > MAX_NIFTI_BYTES {
+            bail!("decompressed NIfTI exceeds {MAX_NIFTI_BYTES} bytes");
+        }
         Ok(out)
     } else {
         Ok(bytes)
@@ -57,14 +67,17 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
         bail!("NIfTI images with {} dimensions are not supported", dims[0]);
     }
     let (w, h) = (dims[1].max(1), dims[2].max(1));
-    let depth = (if dims[0] >= 3 { dims[3].max(1) } else { 1 }) * (if dims[0] >= 4 { dims[4].max(1) } else { 1 });
+    let depth = (if dims[0] >= 3 { dims[3].max(1) } else { 1 })
+        .checked_mul(if dims[0] >= 4 { dims[4].max(1) } else { 1 })
+        .context("NIfTI dimensions overflow")?;
     let datatype = i16_at(70);
     let offset = f32_at(108);
     if !(offset >= 352.0 && offset.fract() == 0.0) {
         bail!("invalid voxel offset {offset}");
     }
     let offset = offset as usize;
-    let n = w * h * depth;
+    let n = w.checked_mul(h).and_then(|v| v.checked_mul(depth)).context("NIfTI dimensions overflow")?;
+    let n2 = n.checked_mul(2).context("NIfTI byte length overflow")?;
     let data = bytes.get(offset..).context("voxel data missing")?;
     let read16 =
         |c: &[u8]| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) };
@@ -72,7 +85,7 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
         2 => (data.get(..n).context("voxel data truncated")?.iter().map(|&v| i32::from(v)).collect(), 8, false),
         256 => (data.get(..n).context("voxel data truncated")?.iter().map(|&v| i32::from(v as i8)).collect(), 8, true),
         4 => (
-            data.get(..2 * n)
+            data.get(..n2)
                 .context("voxel data truncated")?
                 .as_chunks::<2>()
                 .0
@@ -83,7 +96,7 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
             true,
         ),
         512 => (
-            data.get(..2 * n)
+            data.get(..n2)
                 .context("voxel data truncated")?
                 .as_chunks::<2>()
                 .0
@@ -95,7 +108,8 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
         ),
         t => bail!("NIfTI datatype {t} is not supported: Tomoz codes 8- and 16-bit integers"),
     };
-    if data.len() > n * usize::from(bits / 8) {
+    let expected = n.checked_mul(usize::from(bits / 8)).context("NIfTI byte length overflow")?;
+    if data.len() > expected {
         bail!("trailing bytes after the voxel data are not supported");
     }
     let volume = Volume::new(depth, h, w, bits, signed, samples)?;

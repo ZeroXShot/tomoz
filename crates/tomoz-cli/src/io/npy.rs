@@ -10,7 +10,7 @@ pub fn read(bytes: &[u8]) -> Result<Volume> {
         bail!("not a .npy file");
     }
     let major = bytes[6];
-    let (header_len, start) = match major {
+    let (header_len, start): (usize, usize) = match major {
         1 => (usize::from(u16::from_le_bytes([bytes[8], bytes[9]])), 10),
         2 | 3 => {
             let b = bytes.get(8..12).context("truncated .npy header")?;
@@ -18,14 +18,17 @@ pub fn read(bytes: &[u8]) -> Result<Volume> {
         }
         v => bail!("unsupported .npy version {v}"),
     };
-    let header = std::str::from_utf8(bytes.get(start..start + header_len).context("truncated .npy header")?)?;
+    let header_end = start.checked_add(header_len).context("truncated .npy header")?;
+    let header = std::str::from_utf8(bytes.get(start..header_end).context("truncated .npy header")?)?;
     let descr = field(header, "descr").context("missing dtype in .npy header")?;
     if field(header, "fortran_order").is_some_and(|v| v.starts_with("True")) {
         bail!("Fortran-ordered arrays are not supported");
     }
     let shape_text = header.split("'shape':").nth(1).context("missing shape in .npy header")?;
-    let shape_text =
-        &shape_text[shape_text.find('(').context("bad shape")? + 1..shape_text.find(')').context("bad shape")?];
+    let open = shape_text.find('(').context("bad shape")?;
+    let after_open = &shape_text[open + 1..];
+    let close = after_open.find(')').context("bad shape")?;
+    let shape_text = &after_open[..close];
     let shape: Vec<usize> =
         shape_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::parse).collect::<Result<_, _>>()?;
     let (depth, height, width) = match shape[..] {
@@ -33,8 +36,8 @@ pub fn read(bytes: &[u8]) -> Result<Volume> {
         [z, h, w] => (z, h, w),
         _ => bail!("expected a 2-D or 3-D array, got shape {shape:?}"),
     };
-    let data = &bytes[start + header_len..];
-    let n = depth * height * width;
+    let data = &bytes[header_end..];
+    let n = depth.checked_mul(height).and_then(|v| v.checked_mul(width)).context("array dimensions overflow")?;
     let descr = descr.trim_matches(|c| c == '\'' || c == '"');
     let (samples, bits, signed): (Vec<i32>, u8, bool) = match descr {
         "|u1" | "<u1" | "u1" => {
@@ -44,7 +47,8 @@ pub fn read(bytes: &[u8]) -> Result<Volume> {
             (data.get(..n).context("array data truncated")?.iter().map(|&v| i32::from(v as i8)).collect(), 8, true)
         }
         "<u2" | ">u2" | "<i2" | ">i2" => {
-            let raw = data.get(..2 * n).context("array data truncated")?;
+            let byte_len = n.checked_mul(2).context("array byte length overflow")?;
+            let raw = data.get(..byte_len).context("array data truncated")?;
             let big = descr.starts_with('>');
             let signed = descr.ends_with("i2");
             let values = raw

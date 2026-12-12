@@ -204,8 +204,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Decode { input, output } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let volume = tomoz_codec::decode(&bytes, &DecodeOptions::with_registry(&registry))?;
-            let header = tomoz_codec::inspect(&bytes)?;
-            write_volume(&output, &volume, &header.metadata)?;
+            let name = output.to_string_lossy().to_lowercase();
+            let metadata = if name.ends_with(".nii") || name.ends_with(".nii.gz") {
+                tomoz_codec::inspect(&bytes)?.metadata
+            } else {
+                Vec::new()
+            };
+            write_volume(&output, &volume, &metadata)?;
         }
         Command::Info { input, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
@@ -326,22 +331,31 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 /// Files under `inputs`, directories searched recursively, with names
-/// relative to the input they were found under.
+/// relative to the input they were found under (prefixed with the directory
+/// name when several inputs are given so files from different directories do
+/// not collide).
 fn collect_files(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
+    let multi = inputs.len() > 1;
     let mut out = Vec::new();
     for input in inputs {
         if input.is_dir() {
+            let root_prefix = multi.then(|| input.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
             let mut stack = vec![input.clone()];
             while let Some(dir) = stack.pop() {
                 let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<std::io::Result<_>>()?;
                 entries.sort_by_key(fs::DirEntry::path);
                 for e in entries {
                     let path = e.path();
-                    if e.file_type()?.is_dir() {
+                    let ft = e.file_type()?;
+                    if ft.is_dir() {
                         stack.push(path);
-                    } else {
+                    } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
                         let rel = path.strip_prefix(input).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                        out.push((rel, path));
+                        let name = match &root_prefix {
+                            Some(p) => format!("{p}/{rel}"),
+                            None => rel,
+                        };
+                        out.push((name, path));
                     }
                 }
             }
@@ -406,8 +420,15 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
             let bytes = fs::read(&archive).with_context(|| format!("reading {}", archive.display()))?;
             let a = tomoz_archive::Archive::open(&bytes)?;
             let files = a.restore_all(&registry)?;
+            let mut written = std::collections::HashSet::with_capacity(files.len());
             for (i, (entry, data)) in a.instances().iter().zip(files).enumerate() {
-                let rel = safe_relative(&entry.name).unwrap_or_else(|| PathBuf::from(format!("instance-{i:06}.dcm")));
+                let mut rel =
+                    safe_relative(&entry.name).unwrap_or_else(|| PathBuf::from(format!("instance-{i:06}.dcm")));
+                if !written.insert(rel.clone()) {
+                    let file_name = rel.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy());
+                    rel.set_file_name(format!("instance-{i:06}-{file_name}"));
+                    written.insert(rel.clone());
+                }
                 let path = output.join(rel);
                 if let Some(dir) = path.parent() {
                     fs::create_dir_all(dir)?;
