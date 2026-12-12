@@ -144,14 +144,15 @@ fn models(paths: &[PathBuf]) -> Result<(ModelSet, Vec<Model>)> {
     Ok((set, registry))
 }
 
-/// Reads a volume and the metadata that restores its original file.
+/// Reads a volume and the metadata that restores its original file, streaming
+/// from disk so the raw input file is never buffered alongside `Volume`.
 fn read_volume(path: &Path) -> Result<(Volume, Vec<u8>)> {
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let name = path.to_string_lossy().to_lowercase();
     if name.ends_with(".npy") {
-        Ok((io::npy::read(&bytes)?, Vec::new()))
+        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok((io::npy::read_reader(std::io::BufReader::new(file))?, Vec::new()))
     } else if name.ends_with(".nii") || name.ends_with(".nii.gz") {
-        let n = io::nifti::read(&io::nifti::maybe_gunzip(bytes)?)?;
+        let n = io::nifti::read_file(path)?;
         let meta = n.metadata();
         Ok((n.volume, meta))
     } else {
@@ -160,23 +161,40 @@ fn read_volume(path: &Path) -> Result<(Volume, Vec<u8>)> {
 }
 
 fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
+    use std::io::Write;
     let name = path.to_string_lossy().to_lowercase();
-    let bytes = if name.ends_with(".npy") {
-        io::npy::write(volume)
-    } else if name.ends_with(".nii") || name.ends_with(".nii.gz") {
-        let raw = io::nifti::Nifti::restore(metadata, volume).context("the container does not hold a NIfTI header")?;
-        if name.ends_with(".gz") {
-            use std::io::Write;
-            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            gz.write_all(&raw)?;
-            gz.finish()?
-        } else {
-            raw
-        }
+    enum Format {
+        Npy,
+        Nii,
+        NiiGz,
+    }
+    let fmt = if name.ends_with(".npy") {
+        Format::Npy
+    } else if name.ends_with(".nii.gz") {
+        Format::NiiGz
+    } else if name.ends_with(".nii") {
+        Format::Nii
     } else {
-        bail!("unknown output format for {} (expected .npy, .nii or .nii.gz)", path.display())
+        bail!("unknown output format for {} (expected .npy, .nii or .nii.gz)", path.display());
     };
-    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+    let file = fs::File::create(path).with_context(|| format!("writing {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    match fmt {
+        Format::Npy => {
+            io::npy::write_writer(volume, &mut writer).with_context(|| format!("writing {}", path.display()))?;
+        }
+        Format::NiiGz => {
+            let mut gz = flate2::write::GzEncoder::new(&mut writer, flate2::Compression::default());
+            io::nifti::Nifti::write_writer(metadata, volume, &mut gz)
+                .context("the container does not hold a NIfTI header")?;
+            gz.finish().with_context(|| format!("writing {}", path.display()))?;
+        }
+        Format::Nii => {
+            io::nifti::Nifti::write_writer(metadata, volume, &mut writer)
+                .context("the container does not hold a NIfTI header")?;
+        }
+    }
+    writer.flush().with_context(|| format!("writing {}", path.display()))
 }
 
 #[allow(clippy::print_stdout)]
@@ -189,16 +207,18 @@ fn run(cli: Cli) -> Result<()> {
             let t = Instant::now();
             let bytes = tomoz_codec::encode_with_metadata(&volume, &metadata, &options)?;
             let secs = t.elapsed().as_secs_f64();
+            let samples = volume.samples().len() as f64;
+            let raw_bytes = volume.raw_bytes() as f64;
+            drop(volume);
             let output = output.unwrap_or_else(|| PathBuf::from(format!("{}.tmz", input.display())));
             fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
-            let samples = volume.samples().len() as f64;
             println!(
                 "{} → {}: {:.3} bits/sample, ratio {:.2} (vs 16-bit), {:.1} MB/s",
                 input.display(),
                 output.display(),
                 bytes.len() as f64 * 8.0 / samples,
-                volume.raw_bytes() as f64 / bytes.len() as f64,
-                volume.raw_bytes() as f64 / 1e6 / secs
+                raw_bytes / bytes.len() as f64,
+                raw_bytes / 1e6 / secs
             );
         }
         Command::Decode { input, output } => {
@@ -210,6 +230,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 Vec::new()
             };
+            drop(bytes);
             write_volume(&output, &volume, &metadata)?;
         }
         Command::Info { input, json } => {

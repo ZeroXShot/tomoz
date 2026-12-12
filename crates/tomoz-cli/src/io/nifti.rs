@@ -4,7 +4,9 @@
 //! verbatim as container metadata, so an uncompressed `.nii` file is restored
 //! byte for byte.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use tomoz_codec::Volume;
@@ -24,42 +26,40 @@ pub struct Nifti {
 /// Upper bound on an uncompressed NIfTI file read from gzip (guards against
 /// gzip bombs).
 const MAX_NIFTI_BYTES: u64 = 4 << 30;
+/// Maximum NIfTI header + extension bytes (matches the container's 16 MiB metadata limit).
+const MAX_HEADER_BYTES: usize = 16 << 20;
 
-/// Decompresses gzip input; returns other input unchanged.
-pub fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(&bytes[..])
-            .take(MAX_NIFTI_BYTES + 1)
-            .read_to_end(&mut out)
-            .context("gzip")?;
-        if out.len() as u64 > MAX_NIFTI_BYTES {
-            bail!("decompressed NIfTI exceeds {MAX_NIFTI_BYTES} bytes");
-        }
-        Ok(out)
+/// Streams a NIfTI-1 file (plain `.nii` or gzip-compressed `.nii.gz`) from disk
+/// without buffering the whole uncompressed file in memory.
+pub fn read_file(path: &Path) -> Result<Nifti> {
+    let mut reader = BufReader::new(File::open(path).with_context(|| format!("reading {}", path.display()))?);
+    let peek = reader.fill_buf().with_context(|| format!("reading {}", path.display()))?;
+    if peek.starts_with(&[0x1f, 0x8b]) {
+        let limited = flate2::read::MultiGzDecoder::new(reader).take(MAX_NIFTI_BYTES + 1);
+        read_reader(limited, Some(MAX_NIFTI_BYTES))
     } else {
-        Ok(bytes)
+        read_reader(reader, None)
     }
 }
 
-pub fn read(bytes: &[u8]) -> Result<Nifti> {
-    if bytes.len() < 352 {
-        bail!("too short for a NIfTI-1 file");
-    }
-    let big_endian = match (i32::from_le_bytes(bytes[0..4].try_into()?), i32::from_be_bytes(bytes[0..4].try_into()?)) {
+/// Streams a single uncompressed NIfTI-1 image from `r`.
+pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
+    let mut fixed = [0u8; 352];
+    r.read_exact(&mut fixed).map_err(|_| anyhow::anyhow!("too short for a NIfTI-1 file"))?;
+    let big_endian = match (i32::from_le_bytes(fixed[0..4].try_into()?), i32::from_be_bytes(fixed[0..4].try_into()?)) {
         (348, _) => false,
         (_, 348) => true,
         _ => bail!("not a NIfTI-1 file (sizeof_hdr is not 348)"),
     };
     let i16_at = |o: usize| {
-        let b = [bytes[o], bytes[o + 1]];
+        let b = [fixed[o], fixed[o + 1]];
         if big_endian { i16::from_be_bytes(b) } else { i16::from_le_bytes(b) }
     };
     let f32_at = |o: usize| {
-        let b = [bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]];
+        let b = [fixed[o], fixed[o + 1], fixed[o + 2], fixed[o + 3]];
         if big_endian { f32::from_be_bytes(b) } else { f32::from_le_bytes(b) }
     };
-    if &bytes[344..347] != b"n+1" {
+    if &fixed[344..347] != b"n+1" {
         bail!("only single-file NIfTI-1 images (magic n+1) are supported");
     }
     let dims: Vec<usize> = (0..8).map(|i| i16_at(40 + 2 * i).max(0) as usize).collect();
@@ -72,48 +72,68 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
         .context("NIfTI dimensions overflow")?;
     let datatype = i16_at(70);
     let offset = f32_at(108);
-    if !(offset >= 352.0 && offset.fract() == 0.0) {
+    if !(offset >= 352.0 && offset.fract() == 0.0 && offset <= MAX_HEADER_BYTES as f32) {
         bail!("invalid voxel offset {offset}");
     }
     let offset = offset as usize;
-    let n = w.checked_mul(h).and_then(|v| v.checked_mul(depth)).context("NIfTI dimensions overflow")?;
-    let n2 = n.checked_mul(2).context("NIfTI byte length overflow")?;
-    let data = bytes.get(offset..).context("voxel data missing")?;
-    let read16 =
-        |c: &[u8]| if big_endian { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) };
-    let (samples, bits, signed): (Vec<i32>, u8, bool) = match datatype {
-        2 => (data.get(..n).context("voxel data truncated")?.iter().map(|&v| i32::from(v)).collect(), 8, false),
-        256 => (data.get(..n).context("voxel data truncated")?.iter().map(|&v| i32::from(v as i8)).collect(), 8, true),
-        4 => (
-            data.get(..n2)
-                .context("voxel data truncated")?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i32::from(read16(c) as i16))
-                .collect(),
-            16,
-            true,
-        ),
-        512 => (
-            data.get(..n2)
-                .context("voxel data truncated")?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i32::from(read16(c)))
-                .collect(),
-            16,
-            false,
-        ),
+    let (bits, signed): (u8, bool) = match datatype {
+        2 => (8, false),
+        256 => (8, true),
+        4 => (16, true),
+        512 => (16, false),
         t => bail!("NIfTI datatype {t} is not supported: Tomoz codes 8- and 16-bit integers"),
     };
+    let n = w.checked_mul(h).and_then(|v| v.checked_mul(depth)).context("NIfTI dimensions overflow")?;
     let expected = n.checked_mul(usize::from(bits / 8)).context("NIfTI byte length overflow")?;
-    if data.len() > expected {
+    if let Some(limit) = max_bytes
+        && (offset as u64).checked_add(expected as u64).is_none_or(|t| t > limit)
+    {
+        bail!("decompressed NIfTI exceeds {limit} bytes");
+    }
+    let mut header = Vec::with_capacity(offset);
+    header.extend_from_slice(&fixed);
+    if offset > 352 {
+        header.resize(offset, 0);
+        r.read_exact(&mut header[352..]).context("voxel data missing")?;
+    }
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
+    let mut buf = [0u8; 65536];
+    let mut remaining = n;
+    if bits == 8 {
+        while remaining > 0 {
+            let take = remaining.min(buf.len());
+            r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
+            if signed {
+                samples.extend(buf[..take].iter().map(|&v| i32::from(v as i8)));
+            } else {
+                samples.extend(buf[..take].iter().map(|&v| i32::from(v)));
+            }
+            remaining -= take;
+        }
+    } else {
+        while remaining > 0 {
+            let take = remaining.min(buf.len() / 2);
+            let bytes = &mut buf[..take * 2];
+            r.read_exact(bytes).context("voxel data truncated")?;
+            for &c in bytes.as_chunks::<2>().0 {
+                let v = if big_endian { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) };
+                samples.push(if signed { i32::from(v as i16) } else { i32::from(v) });
+            }
+            remaining -= take;
+        }
+    }
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)? > 0 {
         bail!("trailing bytes after the voxel data are not supported");
     }
     let volume = Volume::new(depth, h, w, bits, signed, samples)?;
-    Ok(Nifti { header: bytes[..offset].to_vec(), volume, big_endian })
+    Ok(Nifti { header, volume, big_endian })
+}
+
+#[cfg(test)]
+pub fn read(bytes: &[u8]) -> Result<Nifti> {
+    read_reader(bytes, None)
 }
 
 impl Nifti {
@@ -125,20 +145,42 @@ impl Nifti {
         m
     }
 
-    /// Rebuilds the file from container metadata and decoded voxels.
-    pub fn restore(metadata: &[u8], volume: &Volume) -> Result<Vec<u8>> {
+    /// Streams the rebuilt NIfTI file from container metadata and decoded voxels to `w`.
+    pub fn write_writer<W: Write>(metadata: &[u8], volume: &Volume, mut w: W) -> Result<()> {
         let rest = metadata.strip_prefix(METADATA_TAG.as_slice()).context("metadata is not a NIfTI header")?;
         let (&big, header) = rest.split_first().context("truncated NIfTI metadata")?;
-        let mut out = header.to_vec();
-        for &s in volume.samples() {
-            if volume.bits() <= 8 {
-                out.push(s as u8);
-            } else if big == 1 {
-                out.extend_from_slice(&(s as u16).to_be_bytes());
-            } else {
-                out.extend_from_slice(&(s as u16).to_le_bytes());
+        w.write_all(header)?;
+        let mut buf = [0u8; 65536];
+        if volume.bits() <= 8 {
+            for chunk in volume.samples().chunks(buf.len()) {
+                for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                    *dst = s as u8;
+                }
+                w.write_all(&buf[..chunk.len()])?;
+            }
+        } else if big == 1 {
+            for chunk in volume.samples().chunks(buf.len() / 2) {
+                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = (s as u16).to_be_bytes();
+                }
+                w.write_all(&buf[..chunk.len() * 2])?;
+            }
+        } else {
+            for chunk in volume.samples().chunks(buf.len() / 2) {
+                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = (s as u16).to_le_bytes();
+                }
+                w.write_all(&buf[..chunk.len() * 2])?;
             }
         }
+        Ok(())
+    }
+
+    /// Rebuilds the file into a byte buffer (used by tests).
+    #[cfg(test)]
+    pub fn restore(metadata: &[u8], volume: &Volume) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        Self::write_writer(metadata, volume, &mut out)?;
         Ok(out)
     }
 }

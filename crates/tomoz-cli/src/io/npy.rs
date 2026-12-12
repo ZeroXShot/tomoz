@@ -1,25 +1,36 @@
 //! NumPy `.npy` arrays of 8- and 16-bit integers.
 
+use std::io::{Read, Write};
+
 use anyhow::{Context, Result, bail};
 use tomoz_codec::Volume;
 
-/// Reads a 2-D (H, W) or 3-D (Z, H, W) C-ordered array of `u1`, `i1`, `u2` or
-/// `i2` samples.
-pub fn read(bytes: &[u8]) -> Result<Volume> {
-    if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
+const MAX_HEADER_LEN: usize = 1 << 20;
+
+/// Streams a 2-D `(H, W)` or 3-D `(Z, H, W)` C-ordered array of `u1`, `i1`,
+/// `u2` or `i2` samples from `r` without buffering the whole file in memory.
+pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
+    let mut prefix = [0u8; 10];
+    r.read_exact(&mut prefix).map_err(|_| anyhow::anyhow!("not a .npy file"))?;
+    if &prefix[..6] != b"\x93NUMPY" {
         bail!("not a .npy file");
     }
-    let major = bytes[6];
-    let (header_len, start): (usize, usize) = match major {
-        1 => (usize::from(u16::from_le_bytes([bytes[8], bytes[9]])), 10),
+    let major = prefix[6];
+    let header_len: usize = match major {
+        1 => usize::from(u16::from_le_bytes([prefix[8], prefix[9]])),
         2 | 3 => {
-            let b = bytes.get(8..12).context("truncated .npy header")?;
-            (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize, 12)
+            let mut hi = [0u8; 2];
+            r.read_exact(&mut hi).context("truncated .npy header")?;
+            u32::from_le_bytes([prefix[8], prefix[9], hi[0], hi[1]]) as usize
         }
         v => bail!("unsupported .npy version {v}"),
     };
-    let header_end = start.checked_add(header_len).context("truncated .npy header")?;
-    let header = std::str::from_utf8(bytes.get(start..header_end).context("truncated .npy header")?)?;
+    if header_len > MAX_HEADER_LEN {
+        bail!(".npy header too large ({header_len} bytes)");
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    r.read_exact(&mut header_bytes).context("truncated .npy header")?;
+    let header = std::str::from_utf8(&header_bytes)?;
     let descr = field(header, "descr").context("missing dtype in .npy header")?;
     if field(header, "fortran_order").is_some_and(|v| v.starts_with("True")) {
         bail!("Fortran-ordered arrays are not supported");
@@ -36,35 +47,52 @@ pub fn read(bytes: &[u8]) -> Result<Volume> {
         [z, h, w] => (z, h, w),
         _ => bail!("expected a 2-D or 3-D array, got shape {shape:?}"),
     };
-    let data = &bytes[header_end..];
     let n = depth.checked_mul(height).and_then(|v| v.checked_mul(width)).context("array dimensions overflow")?;
     let descr = descr.trim_matches(|c| c == '\'' || c == '"');
-    let (samples, bits, signed): (Vec<i32>, u8, bool) = match descr {
-        "|u1" | "<u1" | "u1" => {
-            (data.get(..n).context("array data truncated")?.iter().map(|&v| i32::from(v)).collect(), 8, false)
-        }
-        "|i1" | "<i1" | "i1" => {
-            (data.get(..n).context("array data truncated")?.iter().map(|&v| i32::from(v as i8)).collect(), 8, true)
-        }
-        "<u2" | ">u2" | "<i2" | ">i2" => {
-            let byte_len = n.checked_mul(2).context("array byte length overflow")?;
-            let raw = data.get(..byte_len).context("array data truncated")?;
-            let big = descr.starts_with('>');
-            let signed = descr.ends_with("i2");
-            let values = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| {
-                    let v = if big { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) };
-                    if signed { i32::from(v as i16) } else { i32::from(v) }
-                })
-                .collect();
-            (values, 16, signed)
-        }
+    let (bits, signed, big): (u8, bool, bool) = match descr {
+        "|u1" | "<u1" | "u1" => (8, false, false),
+        "|i1" | "<i1" | "i1" => (8, true, false),
+        "<u2" => (16, false, false),
+        ">u2" => (16, false, true),
+        "<i2" => (16, true, false),
+        ">i2" => (16, true, true),
         other => bail!("unsupported dtype {other}: Tomoz codes 8- and 16-bit integers"),
     };
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(n).context("cannot allocate volume samples")?;
+    let mut buf = [0u8; 65536];
+    let mut remaining = n;
+    if bits == 8 {
+        while remaining > 0 {
+            let take = remaining.min(buf.len());
+            r.read_exact(&mut buf[..take]).context("array data truncated")?;
+            if signed {
+                samples.extend(buf[..take].iter().map(|&v| i32::from(v as i8)));
+            } else {
+                samples.extend(buf[..take].iter().map(|&v| i32::from(v)));
+            }
+            remaining -= take;
+        }
+    } else {
+        while remaining > 0 {
+            let take = remaining.min(buf.len() / 2);
+            let bytes = &mut buf[..take * 2];
+            r.read_exact(bytes).context("array data truncated")?;
+            for &c in bytes.as_chunks::<2>().0 {
+                let v = if big { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) };
+                samples.push(if signed { i32::from(v as i16) } else { i32::from(v) });
+            }
+            remaining -= take;
+        }
+    }
     Ok(Volume::new(depth, height, width, bits, signed, samples)?)
+}
+
+/// Reads a 2-D (H, W) or 3-D (Z, H, W) C-ordered array of `u1`, `i1`, `u2` or
+/// `i2` samples from memory.
+#[cfg(test)]
+pub fn read(bytes: &[u8]) -> Result<Volume> {
+    read_reader(bytes)
 }
 
 fn field<'a>(header: &'a str, name: &str) -> Option<&'a str> {
@@ -72,8 +100,8 @@ fn field<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     Some(rest.trim_start().split(',').next()?.trim())
 }
 
-/// Writes a volume as a C-ordered 3-D array (2-D if it has one slice).
-pub fn write(v: &Volume) -> Vec<u8> {
+/// Streams a volume as a C-ordered 3-D array (2-D if it has one slice) to `w`.
+pub fn write_writer<W: Write>(v: &Volume, mut w: W) -> Result<()> {
     let descr = match (v.bits() <= 8, v.signed()) {
         (true, false) => "|u1",
         (true, true) => "|i1",
@@ -91,16 +119,34 @@ pub fn write(v: &Volume) -> Vec<u8> {
         header.push(' ');
     }
     header.push('\n');
-    let mut out = b"\x93NUMPY\x01\x00".to_vec();
-    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
-    out.extend_from_slice(header.as_bytes());
-    for &s in v.samples() {
-        if v.bits() <= 8 {
-            out.push(s as u8);
-        } else {
-            out.extend_from_slice(&(s as u16).to_le_bytes());
+    w.write_all(b"\x93NUMPY\x01\x00")?;
+    w.write_all(&(header.len() as u16).to_le_bytes())?;
+    w.write_all(header.as_bytes())?;
+    let mut buf = [0u8; 65536];
+    if v.bits() <= 8 {
+        for chunk in v.samples().chunks(buf.len()) {
+            for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                *dst = s as u8;
+            }
+            w.write_all(&buf[..chunk.len()])?;
+        }
+    } else {
+        for chunk in v.samples().chunks(buf.len() / 2) {
+            for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                *dst = (s as u16).to_le_bytes();
+            }
+            w.write_all(&buf[..chunk.len() * 2])?;
         }
     }
+    Ok(())
+}
+
+/// Writes a volume as a C-ordered 3-D array (2-D if it has one slice) into a byte buffer.
+#[cfg(test)]
+pub fn write(v: &Volume) -> Vec<u8> {
+    let elem = if v.bits() <= 8 { 1 } else { 2 };
+    let mut out = Vec::with_capacity(128 + v.samples().len() * elem);
+    let _ = write_writer(v, &mut out);
     out
 }
 
