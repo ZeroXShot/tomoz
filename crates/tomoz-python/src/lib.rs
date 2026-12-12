@@ -8,7 +8,7 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods}
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelKind, ModelSet, Volume};
 
 /// A pair of predictor models (2-D and 3-D).
 #[pyclass(name = "Models", module = "tomoz", frozen, skip_from_py_object)]
@@ -24,6 +24,12 @@ impl PyModels {
     fn new(model_2d: &[u8], model_3d: &[u8]) -> PyResult<Self> {
         let two_d = Model::from_bytes(model_2d).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let three_d = Model::from_bytes(model_3d).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if two_d.kind() != ModelKind::TwoD {
+            return Err(PyValueError::new_err("first argument must be a 2-D model"));
+        }
+        if three_d.kind() != ModelKind::ThreeD {
+            return Err(PyValueError::new_err("second argument must be a 3-D model"));
+        }
         Ok(Self { set: ModelSet { two_d, three_d } })
     }
 
@@ -126,12 +132,13 @@ fn encode<'py>(
 
 /// Decompresses a volume; returns a (slices, rows, columns) array.
 #[pyfunction]
-#[pyo3(signature = (data, *, models=None, verify=true, threads=None))]
+#[pyo3(signature = (data, *, models=None, verify=true, max_samples=None, threads=None))]
 fn decode<'py>(
     py: Python<'py>,
     data: &[u8],
     models: Option<&PyModels>,
     verify: bool,
+    max_samples: Option<u64>,
     threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let reg = registry(models);
@@ -139,8 +146,38 @@ fn decode<'py>(
         .detach(|| {
             let mut options = DecodeOptions::with_registry(&reg);
             options.verify_sha256 = verify;
+            if let Some(max) = max_samples {
+                options.max_samples = max;
+            }
             options.threads = threads;
             tomoz_codec::decode(data, &options)
+        })
+        .map_err(codec_err)?;
+    to_array(py, &volume)
+}
+
+/// Decompresses slices `start..end` of a volume, decoding only the tiles that
+/// hold them; returns a (end - start, rows, columns) array.
+#[pyfunction]
+#[pyo3(signature = (data, start, end, *, models=None, max_samples=None, threads=None))]
+fn decode_slices<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    start: usize,
+    end: usize,
+    models: Option<&PyModels>,
+    max_samples: Option<u64>,
+    threads: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let reg = registry(models);
+    let volume = py
+        .detach(|| {
+            let mut options = DecodeOptions::with_registry(&reg);
+            if let Some(max) = max_samples {
+                options.max_samples = max;
+            }
+            options.threads = threads;
+            tomoz_codec::decode_slices(data, &options, start..end)
         })
         .map_err(codec_err)?;
     to_array(py, &volume)
@@ -207,12 +244,20 @@ fn pack_dicom<'py>(
 
 /// Restores every file of an archive; returns a list of (name, bytes).
 #[pyfunction]
-#[pyo3(signature = (data, *, models=None))]
-fn unpack_dicom<'py>(py: Python<'py>, data: &[u8], models: Option<&PyModels>) -> PyResult<Bound<'py, PyList>> {
+#[pyo3(signature = (data, *, models=None, max_samples=None))]
+fn unpack_dicom<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    models: Option<&PyModels>,
+    max_samples: Option<u64>,
+) -> PyResult<Bound<'py, PyList>> {
     let reg = registry(models);
     let (names, files) = py
         .detach(|| -> Result<_, tomoz_archive::Error> {
-            let a = tomoz_archive::Archive::open(data)?;
+            let mut a = tomoz_archive::Archive::open(data)?;
+            if let Some(max) = max_samples {
+                a = a.with_max_samples(max);
+            }
             let names: Vec<String> = a.instances().iter().map(|e| e.name.clone()).collect();
             Ok((names, a.restore_all(&reg)?))
         })
@@ -239,6 +284,7 @@ fn _tomoz(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModels>()?;
     m.add_function(wrap_pyfunction!(encode, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_slices, m)?)?;
     m.add_function(wrap_pyfunction!(info, m)?)?;
     m.add_function(wrap_pyfunction!(pack_dicom, m)?)?;
     m.add_function(wrap_pyfunction!(unpack_dicom, m)?)?;

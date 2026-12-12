@@ -6,6 +6,26 @@
 True
 """
 
-from ._tomoz import Models, __version__, builtin_models, decode, encode, info, pack_dicom, unpack_dicom
+from ._tomoz import (
+    Models,
+    __version__,
+    builtin_models,
+    decode,
+    decode_slices,
+    encode,
+    info,
+    pack_dicom,
+    unpack_dicom,
+)
 
-__all__ = ["Models", "__version__", "builtin_models", "decode", "encode", "info", "pack_dicom", "unpack_dicom"]
+__all__ = [
+    "Models",
+    "__version__",
+    "builtin_models",
+    "decode",
+    "decode_slices",
+    "encode",
+    "info",
+    "pack_dicom",
+    "unpack_dicom",
+]

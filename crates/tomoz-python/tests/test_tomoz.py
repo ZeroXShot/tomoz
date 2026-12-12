@@ -24,6 +24,29 @@ def test_two_dimensional_and_metadata():
     assert tomoz.info(data)["metadata"] == b"hello"
 
 
+def test_decode_slices_and_max_samples():
+    v = (np.arange(10 * 16 * 16) % 4096).astype(np.uint16).reshape(10, 16, 16)
+    data = tomoz.encode(v, slab=4)
+    part = tomoz.decode_slices(data, 3, 7)
+    assert part.shape == (4, 16, 16)
+    assert np.array_equal(part, v[3:7])
+    with pytest.raises(ValueError):
+        tomoz.decode(data, max_samples=100)
+    with pytest.raises(ValueError):
+        tomoz.decode_slices(data, 5, 5)
+
+
+def test_models_role_validation():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "tomoz-codec" / "models"
+    m2 = (root / "tz1-2d.tzm").read_bytes()
+    m3 = (root / "tz1-3d.tzm").read_bytes()
+    assert tomoz.Models(m2, m3).ids[0] != ""
+    with pytest.raises(ValueError):
+        tomoz.Models(m3, m2)
+
+
 def test_errors():
     with pytest.raises(TypeError):
         tomoz.encode(np.zeros((2, 2), np.float32))
