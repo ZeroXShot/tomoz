@@ -20,8 +20,10 @@
 //! Tomoz model format and is stable.
 
 mod kernels;
+mod transpose;
 
 pub use kernels::Kernel;
+pub use transpose::transpose_16x16_into;
 
 /// Largest number of inputs or outputs of a layer.
 pub const MAX_WIDTH: usize = 256;
@@ -130,6 +132,11 @@ pub const fn padded(n: usize) -> usize {
     n.div_ceil(LANES) * LANES
 }
 
+/// Samples processed per cache tile in [`Network::forward`]. Keeping each
+/// tile small ensures intermediate activations stay in L1D cache regardless of
+/// batch width (e.g. 2048-pixel radiographs) and bounds [`Scratch`] size.
+const BATCH_TILE: usize = 64;
+
 impl Network {
     /// Validates `layers` and prepares them for the best kernel available on
     /// this machine.
@@ -197,20 +204,28 @@ impl Network {
     /// Panics if the buffers are shorter than `batch` rows.
     pub fn forward(&self, inputs: &[i8], batch: usize, scratch: &mut Scratch, out: &mut [i32]) {
         let stride = self.input_stride();
+        let outputs = self.outputs();
         assert!(inputs.len() >= batch * stride, "input buffer too short");
-        assert!(out.len() >= batch * self.outputs(), "output buffer too short");
+        assert!(out.len() >= batch * outputs, "output buffer too short");
         let n = self.layers.len();
-        let Scratch { a, b } = scratch;
         if n == 1 {
             kernels::linear(self.kernel, &self.packed[0], &self.layers[0], inputs, batch, out);
             return;
         }
-        Self::hidden_into(self.kernel, &self.packed[0], &self.layers[0], inputs, batch, a);
-        for i in 1..n - 1 {
-            Self::hidden_into(self.kernel, &self.packed[i], &self.layers[i], a, batch, b);
-            core::mem::swap(a, b);
+        let Scratch { a, b } = scratch;
+        let mut start = 0;
+        while start < batch {
+            let len = (batch - start).min(BATCH_TILE);
+            let src = &inputs[start * stride..(start + len) * stride];
+            let dst = &mut out[start * outputs..(start + len) * outputs];
+            Self::hidden_into(self.kernel, &self.packed[0], &self.layers[0], src, len, a);
+            for i in 1..n - 1 {
+                Self::hidden_into(self.kernel, &self.packed[i], &self.layers[i], a, len, b);
+                core::mem::swap(a, b);
+            }
+            kernels::linear(self.kernel, &self.packed[n - 1], &self.layers[n - 1], a, len, dst);
+            start += len;
         }
-        kernels::linear(self.kernel, &self.packed[n - 1], &self.layers[n - 1], a, batch, out);
     }
 
     fn hidden_into(

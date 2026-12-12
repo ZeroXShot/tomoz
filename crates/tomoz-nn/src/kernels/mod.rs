@@ -124,23 +124,34 @@ impl Packed {
                 p.w8 = (0..out_pad).flat_map(|o| (0..in_pad).map(move |i| (o, i))).map(|(o, i)| w(o, i)).collect();
             }
             Kernel::NeonDot => {
-                // [output block of 4][input group of 4][4 outputs × 4 inputs]
-                for o4 in (0..out_pad).step_by(4) {
-                    for g in (0..in_pad).step_by(4) {
-                        for o in o4..o4 + 4 {
-                            for i in g..g + 4 {
-                                p.w8.push(w(o, i));
+                // [output block of 8][input block of 16][lane 0..4][half 0..2][4 outputs × 4 inputs]
+                // Streams linearly in 32-byte pairs (outputs o8..o8+4 and o8+4..o8+8) per SDOT lane.
+                p.w8.reserve(out_pad * in_pad);
+                for o8 in (0..out_pad).step_by(8) {
+                    for g16 in (0..in_pad).step_by(16) {
+                        for lane in 0..4 {
+                            let i0 = g16 + lane * 4;
+                            for half in 0..2 {
+                                let o4 = o8 + half * 4;
+                                for o in o4..o4 + 4 {
+                                    for i in i0..i0 + 4 {
+                                        p.w8.push(w(o, i));
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             Kernel::Neon => {
-                // [output block of 4][input][4 outputs]
+                // [output block of 4][input block of 16][4 outputs × 16 inputs]
+                p.w8.reserve(out_pad * in_pad);
                 for o4 in (0..out_pad).step_by(4) {
-                    for i in 0..in_pad {
+                    for g16 in (0..in_pad).step_by(16) {
                         for o in o4..o4 + 4 {
-                            p.w16.push(i16::from(w(o, i)));
+                            for i in g16..g16 + 16 {
+                                p.w8.push(w(o, i));
+                            }
                         }
                     }
                 }

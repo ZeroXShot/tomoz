@@ -1,204 +1,329 @@
 //! AArch64 Advanced SIMD kernels.
 //!
-//! `*_dot` use the 8-bit dot-product extension (SDOT): one instruction adds
-//! the dot products of four 4-input groups to four accumulators. The others
-//! widen to 16 bits and multiply-accumulate one input at a time.
+//! `*_dot` use the 8-bit dot-product extension (SDOT): eight samples × eight
+//! outputs are accumulated together in 16 independent `int32x4_t` chains so
+//! each weight vector serves eight samples and both ASIMD pipes stay saturated
+//! with zero SDOT latency stalls. The baseline NEON kernels use 8×8→16
+//! widening multiplies (`vmull_s8`) with pairwise accumulation into 32-bit
+//! lanes (`vpadalq_s16`), batched across four samples at once.
 #![allow(unsafe_code)]
 
 use core::arch::aarch64::*;
 
 use super::Packed;
 
-/// Accumulators of the 4 outputs starting at `o4` for the inputs at `x`.
+/// Accumulators of the 8 outputs starting at `o8` for one sample.
 ///
 /// # Safety
 ///
-/// `x` must point to `p.in_pad` readable bytes and the CPU must support the
-/// dot-product extension.
+/// `x` must point to `p.in_pad` readable bytes, `o8 + 8 <= p.out_pad`, and
+/// the CPU must support the dot-product extension.
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn block_dot(p: &Packed, o4: usize, x: *const i8) -> int32x4_t {
-    let groups = p.in_pad / 4;
-    // SAFETY: `o4 + 4 <= out_pad` and the blocks of this output block span
-    // `groups * 16` bytes from its start, within `w8`; `x` is valid for
-    // `in_pad` bytes, read 16 at a time.
+unsafe fn block8_dot1(p: &Packed, o8: usize, x: *const i8) -> [int32x4_t; 2] {
+    // SAFETY: `o8 + 8 <= out_pad` and this block spans `8 * in_pad` bytes in
+    // `w8`; `x` is valid for `in_pad` bytes, read 16 at a time.
     unsafe {
-        let mut acc = vld1q_s32(p.bias.as_ptr().add(o4));
-        let mut w = p.w8.as_ptr().add(o4 * groups * 4);
+        let mut a0 = vld1q_s32(p.bias.as_ptr().add(o8));
+        let mut a1 = vld1q_s32(p.bias.as_ptr().add(o8 + 4));
+        let mut c0 = vdupq_n_s32(0);
+        let mut c1 = vdupq_n_s32(0);
+        let mut w = p.w8.as_ptr().add(o8 * p.in_pad);
         for g16 in 0..p.in_pad / 16 {
             let xv = vld1q_s8(x.add(g16 * 16));
-            acc = vdotq_laneq_s32::<0>(acc, vld1q_s8(w), xv);
-            acc = vdotq_laneq_s32::<1>(acc, vld1q_s8(w.add(16)), xv);
-            acc = vdotq_laneq_s32::<2>(acc, vld1q_s8(w.add(32)), xv);
-            acc = vdotq_laneq_s32::<3>(acc, vld1q_s8(w.add(48)), xv);
-            w = w.add(64);
+            a0 = vdotq_laneq_s32::<0>(a0, vld1q_s8(w), xv);
+            a1 = vdotq_laneq_s32::<0>(a1, vld1q_s8(w.add(16)), xv);
+            c0 = vdotq_laneq_s32::<1>(c0, vld1q_s8(w.add(32)), xv);
+            c1 = vdotq_laneq_s32::<1>(c1, vld1q_s8(w.add(48)), xv);
+            a0 = vdotq_laneq_s32::<2>(a0, vld1q_s8(w.add(64)), xv);
+            a1 = vdotq_laneq_s32::<2>(a1, vld1q_s8(w.add(80)), xv);
+            c0 = vdotq_laneq_s32::<3>(c0, vld1q_s8(w.add(96)), xv);
+            c1 = vdotq_laneq_s32::<3>(c1, vld1q_s8(w.add(112)), xv);
+            w = w.add(128);
         }
-        acc
+        [vaddq_s32(a0, c0), vaddq_s32(a1, c1)]
     }
 }
 
-/// Accumulators of the 4 outputs starting at `o4` for 4 samples at once:
-/// each weight block is loaded once and used for the four samples, and the
-/// four independent accumulator chains hide the latency of SDOT.
+/// Accumulators of the 8 outputs starting at `o8` for 4 samples:
+/// `[sample][half of 4 outputs]`.
 ///
 /// # Safety
 ///
-/// Each `x[i]` must point to `p.in_pad` readable bytes and the CPU must
-/// support the dot-product extension.
+/// Each `x[i]` must point to `p.in_pad` readable bytes, `o8 + 8 <= p.out_pad`,
+/// and the CPU must support the dot-product extension.
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn block_dot4(p: &Packed, o4: usize, x: [*const i8; 4]) -> [int32x4_t; 4] {
-    let groups = p.in_pad / 4;
-    // SAFETY: as in `block_dot`, for each of the four samples.
+unsafe fn block8_dot4(p: &Packed, o8: usize, x: [*const i8; 4]) -> [[int32x4_t; 2]; 4] {
+    // SAFETY: `o8 + 8 <= out_pad` and this block spans `8 * in_pad` bytes in
+    // `w8`; each `x[s]` is valid for `in_pad` bytes.
     unsafe {
-        // Two partial sums per sample (even and odd input groups) give eight
-        // independent dependency chains, enough to keep both SIMD pipes busy
-        // despite the latency of SDOT.
-        let b = vld1q_s32(p.bias.as_ptr().add(o4));
-        let z = vdupq_n_s32(0);
-        let (mut a0, mut a1, mut a2, mut a3) = (b, b, b, b);
-        let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
-        let mut w = p.w8.as_ptr().add(o4 * groups * 4);
+        let b0 = vld1q_s32(p.bias.as_ptr().add(o8));
+        let b1 = vld1q_s32(p.bias.as_ptr().add(o8 + 4));
+        let (mut a00, mut a10, mut a20, mut a30) = (b0, b0, b0, b0);
+        let (mut a01, mut a11, mut a21, mut a31) = (b1, b1, b1, b1);
+        let mut w = p.w8.as_ptr().add(o8 * p.in_pad);
         for g16 in 0..p.in_pad / 16 {
             let x0 = vld1q_s8(x[0].add(g16 * 16));
             let x1 = vld1q_s8(x[1].add(g16 * 16));
             let x2 = vld1q_s8(x[2].add(g16 * 16));
             let x3 = vld1q_s8(x[3].add(g16 * 16));
+            macro_rules! step {
+                ($lane:literal) => {
+                    let w0 = vld1q_s8(w);
+                    let w1 = vld1q_s8(w.add(16));
+                    w = w.add(32);
+                    a00 = vdotq_laneq_s32::<$lane>(a00, w0, x0);
+                    a10 = vdotq_laneq_s32::<$lane>(a10, w0, x1);
+                    a20 = vdotq_laneq_s32::<$lane>(a20, w0, x2);
+                    a30 = vdotq_laneq_s32::<$lane>(a30, w0, x3);
+                    a01 = vdotq_laneq_s32::<$lane>(a01, w1, x0);
+                    a11 = vdotq_laneq_s32::<$lane>(a11, w1, x1);
+                    a21 = vdotq_laneq_s32::<$lane>(a21, w1, x2);
+                    a31 = vdotq_laneq_s32::<$lane>(a31, w1, x3);
+                };
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+        }
+        [[a00, a01], [a10, a11], [a20, a21], [a30, a31]]
+    }
+}
+
+/// Accumulators of the 8 outputs starting at `o8` for 8 samples:
+/// `[sample][half of 4 outputs]`.
+///
+/// Sixteen independent accumulators (8 samples × 2 halves) and linear weight
+/// loads give 4 SDOTs per load with zero dependency stalls and no spills.
+///
+/// # Safety
+///
+/// Each `x[i]` must point to `p.in_pad` readable bytes, `o8 + 8 <= p.out_pad`,
+/// and the CPU must support the dot-product extension.
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn block8_dot8(p: &Packed, o8: usize, x: [*const i8; 8]) -> [[int32x4_t; 2]; 8] {
+    // SAFETY: `o8 + 8 <= out_pad` and this block spans `8 * in_pad` bytes in
+    // `w8`; each `x[s]` is valid for `in_pad` bytes.
+    unsafe {
+        let b0 = vld1q_s32(p.bias.as_ptr().add(o8));
+        let b1 = vld1q_s32(p.bias.as_ptr().add(o8 + 4));
+        let mut a0 = [b0; 8];
+        let mut a1 = [b1; 8];
+        let mut w = p.w8.as_ptr().add(o8 * p.in_pad);
+        for g16 in 0..p.in_pad / 16 {
+            let off = g16 * 16;
+            let xv = [
+                vld1q_s8(x[0].add(off)),
+                vld1q_s8(x[1].add(off)),
+                vld1q_s8(x[2].add(off)),
+                vld1q_s8(x[3].add(off)),
+                vld1q_s8(x[4].add(off)),
+                vld1q_s8(x[5].add(off)),
+                vld1q_s8(x[6].add(off)),
+                vld1q_s8(x[7].add(off)),
+            ];
+            macro_rules! step {
+                ($lane:literal) => {
+                    let w0 = vld1q_s8(w);
+                    let w1 = vld1q_s8(w.add(16));
+                    w = w.add(32);
+                    for s in 0..8 {
+                        a0[s] = vdotq_laneq_s32::<$lane>(a0[s], w0, xv[s]);
+                    }
+                    for s in 0..8 {
+                        a1[s] = vdotq_laneq_s32::<$lane>(a1[s], w1, xv[s]);
+                    }
+                };
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+        }
+        core::array::from_fn(|s| [a0[s], a1[s]])
+    }
+}
+
+/// Requantises 8 accumulators of one sample into 8 bytes in `[0, 127]`.
+///
+/// A negative count makes `vrshlq_s32` a rounding right shift; the saturating
+/// narrowings clamp to `i16` and then `i8`, and the final maximum with zero
+/// completes the clamp to `[0, 127]`. Accumulators are bounded by 2^30, so no
+/// step saturates prematurely and the result equals the scalar definition.
+///
+/// # Safety
+///
+/// `out` must be valid for 8 writable bytes.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn requantize8_ptr(a0: int32x4_t, a1: int32x4_t, sh: int32x4_t, zero: int8x8_t, out: *mut i8) {
+    let q16 = vcombine_s16(vqmovn_s32(vrshlq_s32(a0, sh)), vqmovn_s32(vrshlq_s32(a1, sh)));
+    let v = vmax_s8(vqmovn_s16(q16), zero);
+    // SAFETY: caller guarantees `out` has 8 writable bytes.
+    unsafe { vst1_s8(out, v) };
+}
+
+/// Requantises 8 accumulators each for two samples, sharing the 128-bit
+/// narrow-to-i8 and clamp-to-zero instructions.
+///
+/// # Safety
+///
+/// `out0` and `out1` must each be valid for 8 writable bytes.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn requantize8x2_ptr(
+    a0: [int32x4_t; 2],
+    a1: [int32x4_t; 2],
+    sh: int32x4_t,
+    zero: int8x16_t,
+    out0: *mut i8,
+    out1: *mut i8,
+) {
+    let q0 = vcombine_s16(vqmovn_s32(vrshlq_s32(a0[0], sh)), vqmovn_s32(vrshlq_s32(a0[1], sh)));
+    let q1 = vcombine_s16(vqmovn_s32(vrshlq_s32(a1[0], sh)), vqmovn_s32(vrshlq_s32(a1[1], sh)));
+    let v = vmaxq_s8(vcombine_s8(vqmovn_s16(q0), vqmovn_s16(q1)), zero);
+    // SAFETY: caller guarantees `out0` and `out1` each have 8 writable bytes.
+    unsafe {
+        vst1_s8(out0, vget_low_s8(v));
+        vst1_s8(out1, vget_high_s8(v));
+    }
+}
+
+/// Requantises 4 accumulators of one sample into 4 bytes in `[0, 127]`.
+///
+/// # Safety
+///
+/// `out` must be valid for 4 writable bytes.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn requantize4_ptr(acc: int32x4_t, sh: int32x4_t, zero: int8x8_t, out: *mut i8) {
+    let v = vrshlq_s32(acc, sh);
+    let n16 = vqmovn_s32(v);
+    let n8 = vmax_s8(vqmovn_s16(vcombine_s16(n16, n16)), zero);
+    let word = vget_lane_u32::<0>(vreinterpret_u32_s8(n8));
+    // SAFETY: caller guarantees `out` has 4 writable bytes.
+    unsafe { core::ptr::write_unaligned(out.cast::<u32>(), word) };
+}
+
+/// Stores `n` accumulators (at most 8) into `out`.
+///
+/// # Safety
+///
+/// `out` must be valid for `n` writable `i32`s (`n <= 8`).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store_linear8_ptr(a0: int32x4_t, a1: int32x4_t, out: *mut i32, n: usize) {
+    // SAFETY: caller guarantees `out` has `n` writable `i32`s.
+    unsafe {
+        if n >= 8 {
+            vst1q_s32(out, a0);
+            vst1q_s32(out.add(4), a1);
+        } else if n == 6 {
+            // Fast path for TZ1's 6-output head.
+            vst1q_s32(out, a0);
+            vst1_s32(out.add(4), vget_low_s32(a1));
+        } else {
+            let mut buf = [0i32; 8];
+            vst1q_s32(buf.as_mut_ptr(), a0);
+            vst1q_s32(buf.as_mut_ptr().add(4), a1);
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
+        }
+    }
+}
+
+/// Stores `n` accumulators (at most 4) into `out`.
+///
+/// # Safety
+///
+/// `out` must be valid for `n` writable `i32`s (`n <= 4`).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store_linear4_ptr(acc: int32x4_t, out: *mut i32, n: usize) {
+    // SAFETY: caller guarantees `out` has `n` writable `i32`s.
+    unsafe {
+        if n >= 4 {
+            vst1q_s32(out, acc);
+        } else {
+            let mut buf = [0i32; 4];
+            vst1q_s32(buf.as_mut_ptr(), acc);
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
+        }
+    }
+}
+
+/// Accumulators of the 4 outputs starting at `o4` for one sample, using
+/// baseline NEON 8×8→16 widening multiplies + pairwise 16→32 accumulation.
+///
+/// # Safety
+///
+/// `x` must point to `p.in_pad` readable bytes and `o4 + 4 <= p.out_pad`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn block4_neon1(p: &Packed, o4: usize, x: *const i8) -> int32x4_t {
+    // SAFETY: `o4 + 4 <= out_pad` and `w8` holds `4 * in_pad` bytes for this
+    // block; `x` is valid for `in_pad` bytes.
+    unsafe {
+        let (mut a0, mut a1, mut a2, mut a3) = (vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0));
+        let mut w = p.w8.as_ptr().add(o4 * p.in_pad);
+        for g16 in 0..p.in_pad / 16 {
+            let xv = vld1q_s8(x.add(g16 * 16));
+            let (xlo, xhi) = (vget_low_s8(xv), vget_high_s8(xv));
             let w0 = vld1q_s8(w);
             let w1 = vld1q_s8(w.add(16));
             let w2 = vld1q_s8(w.add(32));
             let w3 = vld1q_s8(w.add(48));
-            a0 = vdotq_laneq_s32::<0>(a0, w0, x0);
-            a1 = vdotq_laneq_s32::<0>(a1, w0, x1);
-            a2 = vdotq_laneq_s32::<0>(a2, w0, x2);
-            a3 = vdotq_laneq_s32::<0>(a3, w0, x3);
-            c0 = vdotq_laneq_s32::<1>(c0, w1, x0);
-            c1 = vdotq_laneq_s32::<1>(c1, w1, x1);
-            c2 = vdotq_laneq_s32::<1>(c2, w1, x2);
-            c3 = vdotq_laneq_s32::<1>(c3, w1, x3);
-            a0 = vdotq_laneq_s32::<2>(a0, w2, x0);
-            a1 = vdotq_laneq_s32::<2>(a1, w2, x1);
-            a2 = vdotq_laneq_s32::<2>(a2, w2, x2);
-            a3 = vdotq_laneq_s32::<2>(a3, w2, x3);
-            c0 = vdotq_laneq_s32::<3>(c0, w3, x0);
-            c1 = vdotq_laneq_s32::<3>(c1, w3, x1);
-            c2 = vdotq_laneq_s32::<3>(c2, w3, x2);
-            c3 = vdotq_laneq_s32::<3>(c3, w3, x3);
             w = w.add(64);
+            a0 = vpadalq_s16(a0, vmull_s8(xlo, vget_low_s8(w0)));
+            a0 = vpadalq_s16(a0, vmull_s8(xhi, vget_high_s8(w0)));
+            a1 = vpadalq_s16(a1, vmull_s8(xlo, vget_low_s8(w1)));
+            a1 = vpadalq_s16(a1, vmull_s8(xhi, vget_high_s8(w1)));
+            a2 = vpadalq_s16(a2, vmull_s8(xlo, vget_low_s8(w2)));
+            a2 = vpadalq_s16(a2, vmull_s8(xhi, vget_high_s8(w2)));
+            a3 = vpadalq_s16(a3, vmull_s8(xlo, vget_low_s8(w3)));
+            a3 = vpadalq_s16(a3, vmull_s8(xhi, vget_high_s8(w3)));
         }
-        [vaddq_s32(a0, c0), vaddq_s32(a1, c1), vaddq_s32(a2, c2), vaddq_s32(a3, c3)]
+        let sums = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+        vaddq_s32(vld1q_s32(p.bias.as_ptr().add(o4)), sums)
     }
 }
 
-/// Accumulators of the 16 outputs starting at `o16` for 4 samples: `[sample][block of 4 outputs]`.
+/// Accumulators of the 4 outputs starting at `o4` for 4 samples using baseline
+/// NEON widening multiplies.
 ///
 /// # Safety
 ///
-/// Each `x[i]` must point to `p.in_pad` readable bytes, `o16 + 16 <= out_pad`
-/// and the CPU must support the dot-product extension.
+/// Each `x[s]` must point to `p.in_pad` readable bytes and `o4 + 4 <= p.out_pad`.
 #[inline]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn block16_dot4(p: &Packed, o16: usize, x: [*const i8; 4]) -> [[int32x4_t; 4]; 4] {
-    let groups = p.in_pad / 4;
-    // SAFETY: the four output blocks of 4 starting at `o16` lie within `w8`
-    // and `bias`; each sample row has `in_pad` bytes.
+#[target_feature(enable = "neon")]
+unsafe fn block4_neon4(p: &Packed, o4: usize, x: [*const i8; 4]) -> [int32x4_t; 4] {
+    // SAFETY: `o4 + 4 <= out_pad` and `w8` holds `4 * in_pad` bytes for this
+    // block; each `x[s]` is valid for `in_pad` bytes.
     unsafe {
-        let mut acc = [[vdupq_n_s32(0); 4]; 4];
-        for (b, row) in acc[0].iter_mut().enumerate() {
-            *row = vld1q_s32(p.bias.as_ptr().add(o16 + 4 * b));
-        }
-        acc[1] = acc[0];
-        acc[2] = acc[0];
-        acc[3] = acc[0];
-        let wbase: [*const i8; 4] = core::array::from_fn(|b| p.w8.as_ptr().add((o16 + 4 * b) * groups * 4));
+        let mut a = [[vdupq_n_s32(0); 4]; 4];
+        let mut w = p.w8.as_ptr().add(o4 * p.in_pad);
         for g16 in 0..p.in_pad / 16 {
-            let xv = [
-                vld1q_s8(x[0].add(g16 * 16)),
-                vld1q_s8(x[1].add(g16 * 16)),
-                vld1q_s8(x[2].add(g16 * 16)),
-                vld1q_s8(x[3].add(g16 * 16)),
-            ];
-            macro_rules! lanes {
-                ($b:literal) => {
-                    let w = wbase[$b].add(g16 * 64);
-                    let (w0, w1, w2, w3) = (vld1q_s8(w), vld1q_s8(w.add(16)), vld1q_s8(w.add(32)), vld1q_s8(w.add(48)));
-                    for s in 0..4 {
-                        let mut a = acc[s][$b];
-                        a = vdotq_laneq_s32::<0>(a, w0, xv[s]);
-                        a = vdotq_laneq_s32::<1>(a, w1, xv[s]);
-                        a = vdotq_laneq_s32::<2>(a, w2, xv[s]);
-                        a = vdotq_laneq_s32::<3>(a, w3, xv[s]);
-                        acc[s][$b] = a;
-                    }
-                };
+            let off = g16 * 16;
+            let xv =
+                [vld1q_s8(x[0].add(off)), vld1q_s8(x[1].add(off)), vld1q_s8(x[2].add(off)), vld1q_s8(x[3].add(off))];
+            for ao in &mut a {
+                let wv = vld1q_s8(w);
+                w = w.add(16);
+                let (wlo, whi) = (vget_low_s8(wv), vget_high_s8(wv));
+                for (acc, &x_s) in ao.iter_mut().zip(&xv) {
+                    *acc = vpadalq_s16(*acc, vmull_s8(vget_low_s8(x_s), wlo));
+                    *acc = vpadalq_s16(*acc, vmull_s8(vget_high_s8(x_s), whi));
+                }
             }
-            lanes!(0);
-            lanes!(1);
-            lanes!(2);
-            lanes!(3);
         }
-        acc
+        let bias = vld1q_s32(p.bias.as_ptr().add(o4));
+        core::array::from_fn(|s| {
+            let sums = vpaddq_s32(vpaddq_s32(a[0][s], a[1][s]), vpaddq_s32(a[2][s], a[3][s]));
+            vaddq_s32(bias, sums)
+        })
     }
-}
-
-/// Requantises 16 accumulators of one sample into 16 bytes.
-#[inline]
-#[target_feature(enable = "neon")]
-fn requantize16(acc: [int32x4_t; 4], shift: u8, out: &mut [i8]) {
-    let sh = vdupq_n_s32(-i32::from(shift));
-    let lo = vcombine_s16(vqmovn_s32(vrshlq_s32(acc[0], sh)), vqmovn_s32(vrshlq_s32(acc[1], sh)));
-    let hi = vcombine_s16(vqmovn_s32(vrshlq_s32(acc[2], sh)), vqmovn_s32(vrshlq_s32(acc[3], sh)));
-    let v = vmaxq_s8(vcombine_s8(vqmovn_s16(lo), vqmovn_s16(hi)), vdupq_n_s8(0));
-    let out: &mut [i8; 16] = (&mut out[..16]).try_into().expect("16 outputs");
-    // SAFETY: `out` is exactly 16 bytes.
-    unsafe { vst1q_s8(out.as_mut_ptr(), v) };
-}
-
-/// Accumulators of the 4 outputs starting at `o4`, 16-bit arithmetic.
-///
-/// # Safety
-///
-/// `x` must point to `p.in_pad` readable bytes.
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn block(p: &Packed, o4: usize, x: *const i8) -> int32x4_t {
-    // SAFETY: the 16-bit weights of this output block span `in_pad * 4`
-    // values from `o4 * in_pad`; `x` is valid for `in_pad` bytes.
-    unsafe {
-        let mut acc = vld1q_s32(p.bias.as_ptr().add(o4));
-        let w = p.w16.as_ptr().add(o4 * p.in_pad);
-        for i in 0..p.in_pad {
-            acc = vmlal_n_s16(acc, vld1_s16(w.add(i * 4)), i16::from(*x.add(i)));
-        }
-        acc
-    }
-}
-
-/// `clamp((acc + 2^(shift-1)) >> shift, 0, 127)` on four lanes, stored as
-/// bytes.
-///
-/// A negative count makes VQRSHL a rounding right shift; the saturating
-/// narrowings clamp to the i16 and then the i8 range, and the final maximum
-/// with zero completes the clamp to `[0, 127]`. Accumulators are bounded by
-/// 2^30, so no step saturates before the narrowing and the result equals the
-/// scalar definition.
-#[inline]
-#[target_feature(enable = "neon")]
-fn requantize4(acc: int32x4_t, shift: u8, out: &mut [i8]) {
-    let v = vqrshlq_s32(acc, vdupq_n_s32(-i32::from(shift)));
-    let n16 = vqmovn_s32(v);
-    let n8 = vmax_s8(vqmovn_s16(vcombine_s16(n16, n16)), vdup_n_s8(0));
-    let word = vget_lane_u32::<0>(vreinterpret_u32_s8(n8));
-    out[..4].copy_from_slice(&word.to_le_bytes().map(|b| b as i8));
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn store_linear(acc: int32x4_t, out: &mut [i32]) {
-    let lanes =
-        [vgetq_lane_s32::<0>(acc), vgetq_lane_s32::<1>(acc), vgetq_lane_s32::<2>(acc), vgetq_lane_s32::<3>(acc)];
-    let n = out.len().min(4);
-    out[..n].copy_from_slice(&lanes[..n]);
 }
 
 /// # Safety
@@ -208,26 +333,44 @@ fn store_linear(acc: int32x4_t, out: &mut [i32]) {
 #[target_feature(enable = "neon,dotprod")]
 pub(super) unsafe fn hidden_dot(p: &Packed, shift: u8, src: &[i8], batch: usize, dst: &mut [i8]) {
     assert!(src.len() >= batch * p.in_pad && dst.len() >= batch * p.out_pad);
-    let full = batch / 4 * 4;
-    for s in (0..full).step_by(4) {
-        let x = core::array::from_fn(|i| src[(s + i) * p.in_pad..].as_ptr());
-        for o16 in (0..p.out_pad).step_by(16) {
-            // SAFETY: each sample has `in_pad` bytes left (asserted above) and
-            // `out_pad` is a multiple of 16.
-            let acc = unsafe { block16_dot4(p, o16, x) };
-            for (i, a) in acc.into_iter().enumerate() {
-                let row = (s + i) * p.out_pad + o16;
-                requantize16(a, shift, &mut dst[row..row + 16]);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let sh = vdupq_n_s32(-i32::from(shift));
+    let zero16 = vdupq_n_s8(0);
+    let zero8 = vdup_n_s8(0);
+    let full8 = batch / 8 * 8;
+    // SAFETY: `src` has `batch * in_pad` readable bytes, `dst` has
+    // `batch * out_pad` writable bytes, and `out_pad` is a multiple of 16.
+    unsafe {
+        for s in (0..full8).step_by(8) {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i8, 8, _>(|i| dst_ptr.add((s + i) * p.out_pad));
+            for o8 in (0..p.out_pad).step_by(8) {
+                let acc = block8_dot8(p, o8, x);
+                requantize8x2_ptr(acc[0], acc[1], sh, zero16, y[0].add(o8), y[1].add(o8));
+                requantize8x2_ptr(acc[2], acc[3], sh, zero16, y[2].add(o8), y[3].add(o8));
+                requantize8x2_ptr(acc[4], acc[5], sh, zero16, y[4].add(o8), y[5].add(o8));
+                requantize8x2_ptr(acc[6], acc[7], sh, zero16, y[6].add(o8), y[7].add(o8));
             }
         }
-    }
-    for s in full..batch {
-        let x = src[s * p.in_pad..].as_ptr();
-        let y = &mut dst[s * p.out_pad..(s + 1) * p.out_pad];
-        for o4 in (0..p.out_pad).step_by(4) {
-            // SAFETY: `x` has `in_pad` bytes left (asserted above).
-            let acc = unsafe { block_dot(p, o4, x) };
-            requantize4(acc, shift, &mut y[o4..o4 + 4]);
+        let mut s = full8;
+        if batch - s >= 4 {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i8, 4, _>(|i| dst_ptr.add((s + i) * p.out_pad));
+            for o8 in (0..p.out_pad).step_by(8) {
+                let acc = block8_dot4(p, o8, x);
+                requantize8x2_ptr(acc[0], acc[1], sh, zero16, y[0].add(o8), y[1].add(o8));
+                requantize8x2_ptr(acc[2], acc[3], sh, zero16, y[2].add(o8), y[3].add(o8));
+            }
+            s += 4;
+        }
+        for s in s..batch {
+            let x = src_ptr.add(s * p.in_pad);
+            let y = dst_ptr.add(s * p.out_pad);
+            for o8 in (0..p.out_pad).step_by(8) {
+                let [a0, a1] = block8_dot1(p, o8, x);
+                requantize8_ptr(a0, a1, sh, zero8, y.add(o8));
+            }
         }
     }
 }
@@ -239,25 +382,44 @@ pub(super) unsafe fn hidden_dot(p: &Packed, shift: u8, src: &[i8], batch: usize,
 #[target_feature(enable = "neon,dotprod")]
 pub(super) unsafe fn linear_dot(p: &Packed, outputs: usize, src: &[i8], batch: usize, out: &mut [i32]) {
     assert!(src.len() >= batch * p.in_pad && out.len() >= batch * outputs);
-    let full = batch / 4 * 4;
-    for s in (0..full).step_by(4) {
-        let x = core::array::from_fn(|i| src[(s + i) * p.in_pad..].as_ptr());
-        for o4 in (0..outputs).step_by(4) {
-            // SAFETY: each sample has `in_pad` bytes left (asserted above).
-            let acc = unsafe { block_dot4(p, o4, x) };
-            for (i, a) in acc.into_iter().enumerate() {
-                let row = (s + i) * outputs;
-                store_linear(a, &mut out[row + o4..row + outputs]);
+    let src_ptr = src.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let full8 = batch / 8 * 8;
+    // SAFETY: `src` has `batch * in_pad` readable bytes and `out` has
+    // `batch * outputs` writable `i32`s.
+    unsafe {
+        for s in (0..full8).step_by(8) {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i32, 8, _>(|i| out_ptr.add((s + i) * outputs));
+            for o8 in (0..outputs).step_by(8) {
+                let n = (outputs - o8).min(8);
+                let acc = block8_dot8(p, o8, x);
+                for (i, [a0, a1]) in acc.into_iter().enumerate() {
+                    store_linear8_ptr(a0, a1, y[i].add(o8), n);
+                }
             }
         }
-    }
-    for s in full..batch {
-        let x = src[s * p.in_pad..].as_ptr();
-        let y = &mut out[s * outputs..(s + 1) * outputs];
-        for o4 in (0..outputs).step_by(4) {
-            // SAFETY: `x` has `in_pad` bytes left (asserted above).
-            let acc = unsafe { block_dot(p, o4, x) };
-            store_linear(acc, &mut y[o4..]);
+        let mut s = full8;
+        if batch - s >= 4 {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i32, 4, _>(|i| out_ptr.add((s + i) * outputs));
+            for o8 in (0..outputs).step_by(8) {
+                let n = (outputs - o8).min(8);
+                let acc = block8_dot4(p, o8, x);
+                for (i, [a0, a1]) in acc.into_iter().enumerate() {
+                    store_linear8_ptr(a0, a1, y[i].add(o8), n);
+                }
+            }
+            s += 4;
+        }
+        for s in s..batch {
+            let x = src_ptr.add(s * p.in_pad);
+            let y = out_ptr.add(s * outputs);
+            for o8 in (0..outputs).step_by(8) {
+                let n = (outputs - o8).min(8);
+                let [a0, a1] = block8_dot1(p, o8, x);
+                store_linear8_ptr(a0, a1, y.add(o8), n);
+            }
         }
     }
 }
@@ -268,13 +430,31 @@ pub(super) unsafe fn linear_dot(p: &Packed, outputs: usize, src: &[i8], batch: u
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn hidden(p: &Packed, shift: u8, src: &[i8], batch: usize, dst: &mut [i8]) {
     assert!(src.len() >= batch * p.in_pad && dst.len() >= batch * p.out_pad);
-    for s in 0..batch {
-        let x = src[s * p.in_pad..].as_ptr();
-        let y = &mut dst[s * p.out_pad..(s + 1) * p.out_pad];
-        for o4 in (0..p.out_pad).step_by(4) {
-            // SAFETY: `x` has `in_pad` bytes left (asserted above).
-            let acc = unsafe { block(p, o4, x) };
-            requantize4(acc, shift, &mut y[o4..o4 + 4]);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let sh = vdupq_n_s32(-i32::from(shift));
+    let zero8 = vdup_n_s8(0);
+    let full = batch / 4 * 4;
+    // SAFETY: `src` has `batch * in_pad` readable bytes and `dst` has
+    // `batch * out_pad` writable bytes.
+    unsafe {
+        for s in (0..full).step_by(4) {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i8, 4, _>(|i| dst_ptr.add((s + i) * p.out_pad));
+            for o4 in (0..p.out_pad).step_by(4) {
+                let acc = block4_neon4(p, o4, x);
+                for (i, a) in acc.into_iter().enumerate() {
+                    requantize4_ptr(a, sh, zero8, y[i].add(o4));
+                }
+            }
+        }
+        for s in full..batch {
+            let x = src_ptr.add(s * p.in_pad);
+            let y = dst_ptr.add(s * p.out_pad);
+            for o4 in (0..p.out_pad).step_by(4) {
+                let acc = block4_neon1(p, o4, x);
+                requantize4_ptr(acc, sh, zero8, y.add(o4));
+            }
         }
     }
 }
@@ -285,13 +465,31 @@ pub(super) unsafe fn hidden(p: &Packed, shift: u8, src: &[i8], batch: usize, dst
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn linear(p: &Packed, outputs: usize, src: &[i8], batch: usize, out: &mut [i32]) {
     assert!(src.len() >= batch * p.in_pad && out.len() >= batch * outputs);
-    for s in 0..batch {
-        let x = src[s * p.in_pad..].as_ptr();
-        let y = &mut out[s * outputs..(s + 1) * outputs];
-        for o4 in (0..outputs).step_by(4) {
-            // SAFETY: `x` has `in_pad` bytes left (asserted above).
-            let acc = unsafe { block(p, o4, x) };
-            store_linear(acc, &mut y[o4..]);
+    let src_ptr = src.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let full = batch / 4 * 4;
+    // SAFETY: `src` has `batch * in_pad` readable bytes and `out` has
+    // `batch * outputs` writable `i32`s.
+    unsafe {
+        for s in (0..full).step_by(4) {
+            let x = core::array::from_fn(|i| src_ptr.add((s + i) * p.in_pad));
+            let y = core::array::from_fn::<*mut i32, 4, _>(|i| out_ptr.add((s + i) * outputs));
+            for o4 in (0..outputs).step_by(4) {
+                let n = (outputs - o4).min(4);
+                let acc = block4_neon4(p, o4, x);
+                for (i, a) in acc.into_iter().enumerate() {
+                    store_linear4_ptr(a, y[i].add(o4), n);
+                }
+            }
+        }
+        for s in full..batch {
+            let x = src_ptr.add(s * p.in_pad);
+            let y = out_ptr.add(s * outputs);
+            for o4 in (0..outputs).step_by(4) {
+                let n = (outputs - o4).min(4);
+                let acc = block4_neon1(p, o4, x);
+                store_linear4_ptr(acc, y.add(o4), n);
+            }
         }
     }
 }
