@@ -54,6 +54,26 @@ impl Volume {
         Ok(Self { depth, height, width, bits, signed, samples })
     }
 
+    /// Constructs a volume whose dimensions, bit depth and sample bounds have
+    /// already been verified by the decoder.
+    pub(crate) fn new_verified(
+        depth: usize,
+        height: usize,
+        width: usize,
+        bits: u8,
+        signed: bool,
+        samples: Vec<i32>,
+    ) -> Self {
+        debug_assert!(depth > 0 && height > 0 && width > 0);
+        debug_assert!(bits > 0 && bits <= MAX_BITS);
+        debug_assert_eq!(depth * height * width, samples.len());
+        debug_assert!({
+            let (lo, hi) = value_range(bits, signed);
+            samples.iter().all(|&v| v >= lo && v <= hi)
+        });
+        Self { depth, height, width, bits, signed, samples }
+    }
+
     /// A volume of unsigned 16-bit samples with `bits` significant bits.
     ///
     /// # Errors
@@ -164,39 +184,79 @@ pub(crate) struct Mapping {
 
 impl Mapping {
     pub(crate) fn analyze(samples: &[i32], allow_packing: bool) -> Self {
-        let lo = samples.iter().copied().min().unwrap_or(0);
-        let hi = samples.iter().copied().max().unwrap_or(0);
-        let span = (hi - lo) as usize;
-        let mut used = vec![false; span + 1];
-        for &v in samples {
-            used[(v - lo) as usize] = true;
+        let Some(&first) = samples.first() else {
+            return Self { offset: 0, max_mapped: 0, table: None };
+        };
+        let (mut lo, mut hi) = (first, first);
+        for &v in &samples[1..] {
+            lo = lo.min(v);
+            hi = hi.max(v);
         }
-        let distinct = used.iter().filter(|&&u| u).count();
-        if allow_packing && span >= 64 && distinct * 4 < (span + 1) * 3 {
-            let table: Vec<i32> = used.iter().enumerate().filter(|(_, u)| **u).map(|(i, _)| i as i32).collect();
+        let span = (hi - lo) as usize;
+        if !allow_packing || span < 64 {
+            return Self { offset: lo, max_mapped: span as i32, table: None };
+        }
+        // `MAX_BITS == 16` bounds `span <= 65535`, so a 1025-word stack bitset
+        // (8.2 KiB) tracks every possible value with zero heap allocation.
+        debug_assert!(span <= 65535);
+        let words = (span >> 6) + 1;
+        let mut bits = [0u64; 1025];
+        for &v in samples {
+            let d = (v - lo) as usize;
+            bits[d >> 6] |= 1u64 << (d & 63);
+        }
+        let distinct: usize = bits[..words].iter().map(|w| w.count_ones() as usize).sum();
+        if distinct * 4 < (span + 1) * 3 {
+            let mut table = Vec::with_capacity(distinct);
+            for (w_idx, &word) in bits[..words].iter().enumerate() {
+                let mut w = word;
+                let base = (w_idx << 6) as i32;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as i32;
+                    table.push(base + tz);
+                    w &= w - 1;
+                }
+            }
             Self { offset: lo, max_mapped: distinct as i32 - 1, table: Some(table) }
         } else {
             Self { offset: lo, max_mapped: span as i32, table: None }
         }
     }
 
-    /// Mapped values of `samples`.
-    pub(crate) fn map(&self, samples: &[i32]) -> Vec<i32> {
+    /// Lookup table `rank[v - offset]` for packed mappings (`None` when
+    /// samples are only shifted). Shared read-only across encoder workers so
+    /// the encoder never materialises a second full-volume `Vec<i32>`.
+    pub(crate) fn rank_table(&self) -> Option<Vec<i32>> {
+        let t = self.table.as_ref()?;
+        let span = t.last().map_or(0, |&v| v as usize);
+        let mut rank = vec![0i32; span + 1];
+        for (r, &v) in t.iter().enumerate() {
+            rank[v as usize] = r as i32;
+        }
+        Some(rank)
+    }
+
+    /// Restores one sample value from its mapped value (`0..=max_mapped`).
+    #[inline(always)]
+    pub(crate) fn unmap_value(&self, v: i32) -> i32 {
         match &self.table {
+            None => v + self.offset,
+            Some(t) => t[v as usize] + self.offset,
+        }
+    }
+
+    /// Mapped values of `samples`.
+    #[cfg(test)]
+    pub(crate) fn map(&self, samples: &[i32]) -> Vec<i32> {
+        match self.rank_table() {
             None => samples.iter().map(|&v| v - self.offset).collect(),
-            Some(t) => {
-                let span = t.last().map_or(0, |&v| v as usize);
-                let mut rank = vec![0i32; span + 1];
-                for (r, &v) in t.iter().enumerate() {
-                    rank[v as usize] = r as i32;
-                }
-                samples.iter().map(|&v| rank[(v - self.offset) as usize]).collect()
-            }
+            Some(rank) => samples.iter().map(|&v| rank[(v - self.offset) as usize]).collect(),
         }
     }
 
     /// Restores sample values from mapped values (which the decoder has
     /// checked to be within `0..=max_mapped`).
+    #[cfg(test)]
     pub(crate) fn unmap_in_place(&self, mapped: &mut [i32]) {
         match &self.table {
             None => mapped.iter_mut().for_each(|v| *v += self.offset),

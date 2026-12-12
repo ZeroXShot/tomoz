@@ -48,13 +48,23 @@ trait Pass {
 
 struct EncodePass<'a> {
     enc: Encoder,
-    tile: &'a [i32],
+    samples: &'a [i32],
+    vol_height: usize,
+    vol_width: usize,
     geom: TileGeom,
+    offset: i32,
+    rank: Option<&'a [i32]>,
 }
 
 impl EncodePass<'_> {
+    #[inline(always)]
     fn value(&self, z: usize, y: usize, x: usize) -> i32 {
-        self.tile[(z * self.geom.height + y) * self.geom.width + x]
+        let raw = self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x];
+        let shifted = raw - self.offset;
+        match self.rank {
+            None => shifted,
+            Some(rank) => rank[shifted as usize],
+        }
     }
 }
 
@@ -65,12 +75,14 @@ impl Pass for EncodePass<'_> {
         Ok(t0)
     }
 
+    #[inline(always)]
     fn flat(&mut self, state: &mut CoderState, ctx: usize, z: usize, y: usize, x: usize, west: i32) -> bool {
         let equal = self.value(z, y, x) == west;
         residual::encode_flat(&mut self.enc, state, ctx, equal);
         equal
     }
 
+    #[inline(always)]
     fn sample(&mut self, state: &mut CoderState, p: Prediction, z: usize, y: usize, x: usize) -> Result<i32, Error> {
         let v = self.value(z, y, x);
         residual::encode(&mut self.enc, state, p, i64::from(v));
@@ -92,10 +104,12 @@ impl Pass for DecodePass<'_> {
         Ok(t0 as i32)
     }
 
+    #[inline(always)]
     fn flat(&mut self, state: &mut CoderState, ctx: usize, _z: usize, _y: usize, _x: usize, _west: i32) -> bool {
         residual::decode_flat(&mut self.dec, state, ctx)
     }
 
+    #[inline(always)]
     fn sample(&mut self, state: &mut CoderState, p: Prediction, _z: usize, _y: usize, _x: usize) -> Result<i32, Error> {
         residual::decode(&mut self.dec, state, p, self.max_value).map(|v| v as i32)
     }
@@ -103,18 +117,34 @@ impl Pass for DecodePass<'_> {
 
 /// Records predictions instead of coding (golden tests and diagnostics).
 struct TracePass<'a> {
-    tile: &'a [i32],
+    samples: &'a [i32],
+    vol_height: usize,
+    vol_width: usize,
     geom: TileGeom,
+    offset: i32,
+    rank: Option<&'a [i32]>,
     trace: Vec<Option<(i64, i64)>>,
+}
+
+impl TracePass<'_> {
+    #[inline(always)]
+    fn value(&self, z: usize, y: usize, x: usize) -> i32 {
+        let raw = self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x];
+        let shifted = raw - self.offset;
+        match self.rank {
+            None => shifted,
+            Some(rank) => rank[shifted as usize],
+        }
+    }
 }
 
 impl Pass for TracePass<'_> {
     fn t0(&mut self, _bits: u32) -> Result<i32, Error> {
-        Ok(self.tile[0])
+        Ok(self.value(0, 0, 0))
     }
 
     fn flat(&mut self, _state: &mut CoderState, _ctx: usize, z: usize, y: usize, x: usize, west: i32) -> bool {
-        let equal = self.tile[(z * self.geom.height + y) * self.geom.width + x] == west;
+        let equal = self.value(z, y, x) == west;
         if equal {
             self.trace.push(None);
         }
@@ -123,14 +153,25 @@ impl Pass for TracePass<'_> {
 
     fn sample(&mut self, _state: &mut CoderState, p: Prediction, z: usize, y: usize, x: usize) -> Result<i32, Error> {
         self.trace.push(Some((p.mu16, p.log_scale8)));
-        Ok(self.tile[(z * self.geom.height + y) * self.geom.width + x])
+        Ok(self.value(z, y, x))
     }
 }
 
 /// Predictions of every sample of a tile in raster order: `None` where the
 /// flat-region flag alone codes the sample, else `(mu16, log_scale8)`.
-pub(crate) fn trace(tile: &[i32], geom: TileGeom, models: &ModelSet, max_value: i64) -> Vec<Option<(i64, i64)>> {
-    let mut pass = TracePass { tile, geom, trace: Vec::with_capacity(geom.samples()) };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace(
+    samples: &[i32],
+    vol_height: usize,
+    vol_width: usize,
+    geom: TileGeom,
+    offset: i32,
+    rank: Option<&[i32]>,
+    models: &ModelSet,
+    max_value: i64,
+) -> Vec<Option<(i64, i64)>> {
+    let mut pass =
+        TracePass { samples, vol_height, vol_width, geom, offset, rank, trace: Vec::with_capacity(geom.samples()) };
     let _ = run(&mut pass, geom, models, max_value, |_| {});
     pass.trace
 }
@@ -138,6 +179,32 @@ pub(crate) fn trace(tile: &[i32], geom: TileGeom, models: &ModelSet, max_value: 
 /// Bits needed for values in `0..=max_value`.
 fn value_bits(max_value: i64) -> u32 {
     (64 - max_value.leading_zeros()).max(1)
+}
+
+/// Cold fallback for a candidate-flat pixel that exited the flat-region
+/// shortcut and needs a single-sample network evaluation.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn code_escaped<P: Pass>(
+    pass: &mut P,
+    state: &mut CoderState,
+    kind: ModelKind,
+    model: &Model,
+    cur: &Plane,
+    prev: Option<(&Plane, &Plane)>,
+    (z, y, x): (usize, usize, usize),
+    near_vals: [i32; 3],
+    max_value: i64,
+    work: &mut Work,
+) -> Result<i32, Error> {
+    let r = work.ctx.r[x];
+    let a4 = work.ctx.a4[x];
+    let inv = pixel_context(kind, cur, prev, (y, x), r, a4, &mut work.single_in);
+    model.network().forward(&work.single_in, 1, &mut work.scratch, &mut work.single_out);
+    let nr = near(near_vals, r, inv);
+    let (mu16, log_scale8) = head(&work.single_out, r, a4, nr, model.out_shift(), max_value);
+    pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)
 }
 
 /// Runs a pass over the tile; `sink` receives every sample in raster order.
@@ -172,7 +239,7 @@ fn run<P: Pass>(
         let out_shift = model.out_shift();
         cur.begin(t0);
         for y in 0..h {
-            cur.begin_row(y, t0);
+            let left_pad = cur.begin_row(y, t0);
             let prev = (z > 0).then_some((&p1, if z >= 2 { &p2 } else { &p1 }));
             let (batch, count) = row_context(kind, &cur, prev, y, stride, &mut work.ctx)?;
             if count > 0 {
@@ -184,46 +251,128 @@ fn run<P: Pass>(
                 }
                 net.forward(&work.ctx.inputs, count, &mut work.scratch, &mut work.out[..out_len]);
             }
-            let mut nf_idx = 0usize;
+            let (mut www, mut ww, mut west) = (left_pad, left_pad, left_pad);
             let mut previous_was_flat = false;
-            for x in 0..w {
-                let (yi, xi) = (y as isize, x as isize);
-                let west = cur.at(yi, xi - 1);
-                let ww = cur.at(yi, xi - 2);
-                let flat_val = work.ctx.flat[x];
-                if flat_val >= 0 && flat_val == west && (three_d || ww == west) {
-                    let ctx = residual::flat_context(three_d, previous_was_flat);
-                    if pass.flat(state, ctx, z, y, x, west) {
-                        cur.set(y, x, west);
-                        sink(west);
-                        previous_was_flat = true;
-                        continue;
-                    }
-                }
-                let (inv, pred_out): (i32, &[i32]) = match batch {
-                    RowBatch::Range(lo, hi) if x >= lo && x < hi => {
-                        let slot = x - lo;
-                        (work.ctx.inv[x], &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS])
-                    }
-                    RowBatch::Sparse if flat_val < 0 => {
-                        let slot = nf_idx;
-                        nf_idx += 1;
-                        (work.ctx.inv[x], &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS])
-                    }
-                    _ => {
-                        let inv =
-                            pixel_context(kind, &cur, prev, (y, x), work.ctx.r[x], work.ctx.a4[x], &mut work.single_in);
-                        net.forward(&work.single_in, 1, &mut work.scratch, &mut work.single_out);
-                        (inv, &work.single_out)
+
+            // Helper macro so `match batch` is hoisted out of the per-pixel loop
+            // and `(www, ww, west)` live in registers instead of `cur.at(...)` loads.
+            macro_rules! code_flat_only_range {
+                ($range:expr) => {
+                    for x in $range {
+                        let flat_val = work.ctx.flat[x];
+                        if flat_val == west && (three_d || ww == west) {
+                            let ctx = residual::flat_context(three_d, previous_was_flat);
+                            if pass.flat(state, ctx, z, y, x, west) {
+                                cur.row_slice_mut(y)[x] = west as u16;
+                                sink(west);
+                                www = ww;
+                                ww = west;
+                                previous_was_flat = true;
+                                continue;
+                            }
+                        }
+                        previous_was_flat = false;
+                        let v = code_escaped(
+                            pass,
+                            state,
+                            kind,
+                            model,
+                            &cur,
+                            prev,
+                            (z, y, x),
+                            [west, ww, www],
+                            max_value,
+                            &mut work,
+                        )?;
+                        cur.row_slice_mut(y)[x] = v as u16;
+                        sink(v);
+                        www = ww;
+                        ww = west;
+                        west = v;
                     }
                 };
-                previous_was_flat = false;
-                let r = work.ctx.r[x];
-                let nr = near([west, ww, cur.at(yi, xi - 3)], r, inv);
-                let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
-                let v = pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?;
-                cur.set(y, x, v);
-                sink(v);
+            }
+
+            match batch {
+                RowBatch::Empty => {
+                    code_flat_only_range!(0..w);
+                }
+                RowBatch::Range(lo, hi) => {
+                    code_flat_only_range!(0..lo);
+                    for x in lo..hi {
+                        let flat_val = work.ctx.flat[x];
+                        if flat_val >= 0 && flat_val == west && (three_d || ww == west) {
+                            let ctx = residual::flat_context(three_d, previous_was_flat);
+                            if pass.flat(state, ctx, z, y, x, west) {
+                                cur.row_slice_mut(y)[x] = west as u16;
+                                sink(west);
+                                www = ww;
+                                ww = west;
+                                previous_was_flat = true;
+                                continue;
+                            }
+                        }
+                        previous_was_flat = false;
+                        let slot = x - lo;
+                        let pred_out = &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS];
+                        let r = work.ctx.r[x];
+                        let nr = near([west, ww, www], r, work.ctx.inv[x]);
+                        let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
+                        let v = pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?;
+                        cur.row_slice_mut(y)[x] = v as u16;
+                        sink(v);
+                        www = ww;
+                        ww = west;
+                        west = v;
+                    }
+                    code_flat_only_range!(hi..w);
+                }
+                RowBatch::Sparse => {
+                    let mut nf_idx = 0usize;
+                    for x in 0..w {
+                        let flat_val = work.ctx.flat[x];
+                        let v = if flat_val < 0 {
+                            let slot = nf_idx;
+                            nf_idx += 1;
+                            previous_was_flat = false;
+                            let pred_out = &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS];
+                            let r = work.ctx.r[x];
+                            let nr = near([west, ww, www], r, work.ctx.inv[x]);
+                            let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
+                            pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?
+                        } else {
+                            if flat_val == west && (three_d || ww == west) {
+                                let ctx = residual::flat_context(three_d, previous_was_flat);
+                                if pass.flat(state, ctx, z, y, x, west) {
+                                    cur.row_slice_mut(y)[x] = west as u16;
+                                    sink(west);
+                                    www = ww;
+                                    ww = west;
+                                    previous_was_flat = true;
+                                    continue;
+                                }
+                            }
+                            previous_was_flat = false;
+                            code_escaped(
+                                pass,
+                                state,
+                                kind,
+                                model,
+                                &cur,
+                                prev,
+                                (z, y, x),
+                                [west, ww, www],
+                                max_value,
+                                &mut work,
+                            )?
+                        };
+                        cur.row_slice_mut(y)[x] = v as u16;
+                        sink(v);
+                        www = ww;
+                        ww = west;
+                        west = v;
+                    }
+                }
             }
             cur.end_row(y);
         }
@@ -234,25 +383,43 @@ fn run<P: Pass>(
     Ok(())
 }
 
-/// Encodes the samples of a tile (raster order, values in `0..=max_value`).
-pub(crate) fn encode(tile: &[i32], geom: TileGeom, models: &ModelSet, max_value: i64) -> Result<Vec<u8>, Error> {
-    debug_assert_eq!(tile.len(), geom.samples());
-    let mut pass = EncodePass { enc: Encoder::with_capacity(geom.samples()), tile, geom };
+/// Encodes a tile directly from the volume's unmapped samples (mapping each
+/// sample on the fly to avoid allocating a full-volume mapped copy or tile copy).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode(
+    samples: &[i32],
+    vol_height: usize,
+    vol_width: usize,
+    geom: TileGeom,
+    offset: i32,
+    rank: Option<&[i32]>,
+    models: &ModelSet,
+    max_value: i64,
+) -> Result<Vec<u8>, Error> {
+    // Typical medical tiles compress to 4–6 bits/sample (~0.5–0.75 B/sample),
+    // so starting at `samples / 2` avoids over-allocating per tile.
+    let mut pass = EncodePass {
+        enc: Encoder::with_capacity(geom.samples() / 2),
+        samples,
+        vol_height,
+        vol_width,
+        geom,
+        offset,
+        rank,
+    };
     run(&mut pass, geom, models, max_value, |_| {})?;
     Ok(pass.enc.finish())
 }
 
-/// Decodes a tile into `out` (raster order).
-pub(crate) fn decode(
+/// Decodes a tile, delivering each mapped sample in raster order to `sink`.
+pub(crate) fn decode_with(
     bytes: &[u8],
     geom: TileGeom,
     models: &ModelSet,
     max_value: i64,
-    out: &mut Vec<i32>,
+    sink: impl FnMut(i32),
 ) -> Result<(), Error> {
-    out.clear();
-    out.try_reserve_exact(geom.samples()).map_err(|_| Error::TooLarge(geom.samples()))?;
     let mut pass = DecodePass { dec: Decoder::new(bytes), max_value };
-    run(&mut pass, geom, models, max_value, |v| out.push(v))?;
+    run(&mut pass, geom, models, max_value, sink)?;
     pass.dec.finish().map_err(|_| Error::Corrupt("tile stream does not end where expected"))
 }

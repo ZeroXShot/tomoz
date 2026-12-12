@@ -53,6 +53,7 @@ struct Plan {
 }
 
 impl Prediction {
+    #[inline]
     fn plan(self) -> Plan {
         let predicted = (self.mu16 + 8) >> 4;
         let frac = self.mu16 - 16 * predicted;
@@ -70,14 +71,17 @@ pub(crate) fn flat_context(three_d: bool, previous_was_flat: bool) -> usize {
     usize::from(three_d) * 2 + usize::from(previous_was_flat)
 }
 
+#[inline]
 pub(crate) fn encode_flat(enc: &mut Encoder, s: &mut CoderState, ctx: usize, equal: bool) {
     enc.encode_bit(&mut s.flat[ctx], !equal);
 }
 
+#[inline]
 pub(crate) fn decode_flat(dec: &mut Decoder<'_>, s: &mut CoderState, ctx: usize) -> bool {
     !dec.decode_bit(&mut s.flat[ctx])
 }
 
+#[inline]
 pub(crate) fn encode(enc: &mut Encoder, s: &mut CoderState, p: Prediction, x: i64) {
     let plan = p.plan();
     let e = x - plan.predicted;
@@ -101,6 +105,7 @@ pub(crate) fn encode(enc: &mut Encoder, s: &mut CoderState, p: Prediction, x: i6
     }
 }
 
+#[inline]
 pub(crate) fn decode(dec: &mut Decoder<'_>, s: &mut CoderState, p: Prediction, max_value: i64) -> Result<i64, Error> {
     let plan = p.plan();
     let token = dec.decode_symbol(&mut s.token[plan.token_ctx]) as u64;

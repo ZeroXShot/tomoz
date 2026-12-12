@@ -6,9 +6,9 @@
 const LOG8_MANTISSA: [i64; 8] = [0, 1, 3, 4, 5, 6, 6, 7];
 
 /// `8 * log2(x)` for `x >= 1`, from the position of the leading one and the
-/// three bits after it. Returns 0 for `x == 0`.
-#[inline]
-#[must_use]
+/// three bits after it. Returns 0 for `x == 0`. Reference definition tested
+/// against [`ilog2_8_u32`].
+#[cfg(test)]
 pub fn ilog2_8(x: u64) -> i64 {
     if x == 0 {
         return 0;
@@ -16,6 +16,16 @@ pub fn ilog2_8(x: u64) -> i64 {
     let e = 63 - i64::from(x.leading_zeros());
     let m = if e >= 3 { (x >> (e - 3)) & 7 } else { (x << (3 - e)) & 7 };
     8 * e + LOG8_MANTISSA[m as usize]
+}
+
+/// Branch-free `8 * log2(x)` for `1 <= x < 2^29`.
+#[inline]
+#[must_use]
+pub(crate) fn ilog2_8_u32(x: u32) -> i64 {
+    debug_assert!((1..(1 << 29)).contains(&x));
+    let e = 31 - x.leading_zeros();
+    let m = ((x << 3) >> e) & 7;
+    8 * i64::from(e) + LOG8_MANTISSA[m as usize]
 }
 
 /// Piecewise-linear companding of a magnitude in 1/16 units to `[0, 127]`:
@@ -52,6 +62,9 @@ mod tests {
             assert_eq!(ilog2_8(x), want, "x = {x}");
         }
         assert_eq!(ilog2_8(1 << 40), 320);
+        for x in 1..=300_000u32 {
+            assert_eq!(ilog2_8_u32(x), ilog2_8(u64::from(x)), "x = {x}");
+        }
     }
 
     #[test]
