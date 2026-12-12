@@ -31,13 +31,27 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 ### Performance
 
 - Codec (`tomoz-codec`): skip feature quantisation and neural network
-  evaluation on candidate-flat background pixels (100 % bit-identical output),
-  and reuse stack buffers for tile CRC-32C and volume SHA-256 hashing.
-- Neural runtime (`tomoz-nn`): 4-sample batched AVX2 kernel with vectorised
-  widening/narrowing and zero per-call heap allocations; remove per-call heap
-  allocations in the WebAssembly SIMD kernel.
-- Archive (`tomoz-archive`): cap zstd compression level for already-compressed
-  (`Encapsulated`/`Deflated`) stored DICOM instances.
+  evaluation on candidate-flat background rows and margins (100 % bit-identical
+  output); tile feature packing in 16-pixel strips with SIMD 16×16 transpose,
+  a reciprocal LUT for `2²² / a4`, branch-free `ilog2_8_u32`, `u16` tile
+  planes (halving per-thread cache working set), and register-carried left
+  neighbours; eliminate full-volume intermediate copies on both encode and
+  decode (halving peak RSS on large volumes), run volume SHA-256 alongside tile
+  encoding, stream CRC-32C during decode, and reuse stack buffers for hashing.
+- Neural runtime (`tomoz-nn`): 8×8 `NeonDot` kernel with linear weight layout
+  and paired requantisation, 3× faster baseline `Neon` widening-multiply
+  kernel, 4-sample batched `Avx2` kernel with vectorised widening/narrowing and
+  zero per-call heap allocations, zero-alloc `Wasm128` kernel, L1-cache batch
+  tiling (`BATCH_TILE = 64`, 6 KiB fixed scratch per thread), and SIMD
+  `transpose_16x16_into` across AArch64 NEON, x86-64 SSE2 and WASM SIMD128.
+- Entropy coder (`tomoz-entropy`): 16-bit vectorised `Cdf::update`,
+  multiplication-free `N = 16` boundary arithmetic, reduced critical-path
+  multiplies in `Decoder::decode_symbol`, and loop-free fast paths in
+  `Encoder::shift_low` and bypass coding.
+- Archive & CLI (`tomoz-archive`, `tomoz-cli`): extract DICOM stack samples
+  lazily per stack (avoiding holding all stacks' `Vec<i32>` in memory at once),
+  cap zstd level for already-compressed (`Encapsulated`/`Deflated`) instances,
+  and stream `.npy`/`.nii`/`.nii.gz` file I/O instead of buffering whole files.
 
 ### Fixed
 
