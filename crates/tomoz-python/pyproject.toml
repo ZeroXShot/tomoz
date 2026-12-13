@@ -18,6 +18,9 @@ classifiers = [
 ]
 dynamic = ["version"]
 
+[project.scripts]
+tomoz-nnunet = "tomoz.nnunet:main"
+
 [project.urls]
 Repository = "https://github.com/ZeroXShot/tomoz"
 

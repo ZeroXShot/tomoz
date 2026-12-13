@@ -6,6 +6,7 @@
 True
 """
 
+from . import nifti, nnunet
 from ._tomoz import (
     Models,
     __version__,
@@ -26,6 +27,8 @@ __all__ = [
     "decode_slices",
     "encode",
     "info",
+    "nifti",
+    "nnunet",
     "pack_dicom",
     "unpack_dicom",
 ]
