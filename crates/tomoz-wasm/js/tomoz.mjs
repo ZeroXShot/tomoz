@@ -63,6 +63,14 @@ function sampleBytes(data, signed) {
   return asBytes(out);
 }
 
+const PROFILE_CODES = {
+  balanced: 0,
+  default: 0,
+  fast: 1,
+  max: 2,
+  best: 2,
+};
+
 /** A loaded instance of the codec. Not safe to share between threads. */
 export class Tomoz {
   #exports;
@@ -149,20 +157,51 @@ export class Tomoz {
    *
    * @param {{ depth: number, height: number, width: number, bits: number,
    *   signed?: boolean, data: ArrayLike<number> }} volume
-   * @param {{ slab?: number, stripe?: number, packing?: boolean }} [options]
+   * @param {{ slab?: number, stripe?: number, packing?: boolean, profile?: "fast" | "balanced" | "max" }} [options]
    *   Tiles of `slab` slices × `stripe` rows (default 32 × 512); `packing`
-   *   (default true) codes sparse value sets through a histogram.
+   *   (default true) codes sparse value sets through a histogram; `profile`
+   *   selects the built-in predictor (`"fast"`, `"balanced"` or `"max"`).
    * @returns {Uint8Array}
    */
-  encode(volume, { slab = 0, stripe = 0, packing = true } = {}) {
+  encode(volume, { slab = 0, stripe = 0, packing = true, profile = "balanced" } = {}) {
     const { depth, height, width, bits, signed = false, data } = volume;
     for (const [k, v] of Object.entries({ depth, height, width, bits, slab, stripe })) {
       if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) throw new RangeError(`${k} must be a non-negative integer`);
     }
+    const profileCode = PROFILE_CODES[String(profile).toLowerCase()];
+    if (profileCode === undefined) {
+      throw new RangeError(`unknown profile ${JSON.stringify(profile)} (expected "fast", "balanced" or "max")`);
+    }
     if (data.length !== depth * height * width) {
       throw new TomozError(`${data.length} samples for ${depth}×${height}×${width}`);
     }
-    return this.#call("tomoz_encode", sampleBytes(data, signed), depth, height, width, bits, signed ? 1 : 0, slab, stripe,
-      packing ? 1 : 0);
+    const bytes = sampleBytes(data, signed);
+    if (profileCode === 0) {
+      return this.#call(
+        "tomoz_encode",
+        bytes,
+        depth,
+        height,
+        width,
+        bits,
+        signed ? 1 : 0,
+        slab,
+        stripe,
+        packing ? 1 : 0,
+      );
+    }
+    return this.#call(
+      "tomoz_encode_with_profile",
+      bytes,
+      depth,
+      height,
+      width,
+      bits,
+      signed ? 1 : 0,
+      slab,
+      stripe,
+      packing ? 1 : 0,
+      profileCode,
+    );
   }
 }

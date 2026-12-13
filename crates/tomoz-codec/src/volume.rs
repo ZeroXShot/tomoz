@@ -453,6 +453,7 @@ impl Mapping {
     }
 
     /// Restores one sample value from its mapped value (`0..=max_mapped`).
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn unmap_value(&self, v: i32) -> i32 {
         match &self.table {

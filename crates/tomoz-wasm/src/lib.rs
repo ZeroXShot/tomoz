@@ -14,12 +14,12 @@
 
 use std::cell::RefCell;
 
-use tomoz_codec::{DecodeOptions, EncodeOptions, ModelSet, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Profile, Volume};
 
 thread_local! {
     static RESULT_LEN: RefCell<usize> = const { RefCell::new(0) };
     static ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static MODELS: ModelSet = ModelSet::builtin();
+    static REGISTRY: Vec<Model> = ModelSet::builtin_registry();
 }
 
 /// Largest volume decoded in WebAssembly: 128 million samples (256 MiB as
@@ -122,8 +122,8 @@ pub fn volume_bytes(v: &Volume) -> Vec<u8> {
 pub unsafe extern "C" fn tomoz_decode(ptr: *const u8, len: usize, z0: u32, z1: u32) -> *mut u8 {
     // SAFETY: guaranteed by the caller.
     let data = unsafe { input(ptr, len) };
-    MODELS.with(|models| {
-        let mut options = DecodeOptions::with_registry(models);
+    REGISTRY.with(|registry| {
+        let mut options = DecodeOptions::with_registry(registry);
         options.max_samples = MAX_WASM_SAMPLES;
         let result = if z1 == 0 {
             tomoz_codec::decode(data, &options)
@@ -162,9 +162,9 @@ pub unsafe extern "C" fn tomoz_info(ptr: *const u8, len: usize) -> *mut u8 {
 }
 
 /// Encodes a volume of 16-bit little-endian samples (`depth × height ×
-/// width` of them, two's complement when `signed`) into tiles of `slab`
-/// slices × `stripe` rows (0: the defaults, 32 × 512); `packing` (0 or 1)
-/// allows histogram packing.
+/// width` of them, two's complement when `signed`) with the default balanced
+/// profile into tiles of `slab` slices × `stripe` rows (0: the defaults,
+/// 32 × 512); `packing` (0 or 1) allows histogram packing.
 ///
 /// # Safety
 ///
@@ -183,6 +183,37 @@ pub unsafe extern "C" fn tomoz_encode(
     stripe: u32,
     packing: u32,
 ) -> *mut u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { tomoz_encode_with_profile(ptr, len, depth, height, width, bits, signed, slab, stripe, packing, 0) }
+}
+
+/// Like [`tomoz_encode`], selecting a built-in predictor profile
+/// (`0` = balanced, `1` = fast, `2` = max).
+///
+/// # Safety
+///
+/// `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tomoz_encode_with_profile(
+    ptr: *const u8,
+    len: usize,
+    depth: u32,
+    height: u32,
+    width: u32,
+    bits: u32,
+    signed: u32,
+    slab: u32,
+    stripe: u32,
+    packing: u32,
+    profile: u32,
+) -> *mut u8 {
+    let profile = match profile {
+        0 => Profile::Balanced,
+        1 => Profile::Fast,
+        2 => Profile::Max,
+        _ => return fail(format!("unknown profile code {profile} (expected 0=balanced, 1=fast, 2=max)")),
+    };
     // SAFETY: guaranteed by the caller.
     let data = unsafe { input(ptr, len) };
     if data.len() % 2 != 0 {
@@ -205,19 +236,17 @@ pub unsafe extern "C" fn tomoz_encode(
     let (Ok(slab), Ok(stripe)) = (u16::try_from(slab), u16::try_from(stripe)) else {
         return fail("slab and stripe must be below 65536");
     };
-    MODELS.with(|models| {
-        let defaults = EncodeOptions::with_models(models.clone());
-        let options = EncodeOptions {
-            slab: if slab == 0 { defaults.slab } else { slab },
-            stripe: if stripe == 0 { defaults.stripe } else { stripe },
-            packing: packing != 0,
-            ..defaults
-        };
-        match tomoz_codec::encode(&volume, &options) {
-            Ok(b) => give(b),
-            Err(e) => fail(e),
-        }
-    })
+    let defaults = EncodeOptions::with_profile(profile);
+    let options = EncodeOptions {
+        slab: if slab == 0 { defaults.slab } else { slab },
+        stripe: if stripe == 0 { defaults.stripe } else { stripe },
+        packing: packing != 0,
+        ..defaults
+    };
+    match tomoz_codec::encode(&volume, &options) {
+        Ok(b) => give(b),
+        Err(e) => fail(e),
+    }
 }
 
 #[cfg(test)]
@@ -245,9 +274,22 @@ mod tests {
             tomoz_free(one, one_len);
             tomoz_free(dec, dec_len);
             tomoz_free(enc, enc_len);
+            for code in [0u32, 1, 2] {
+                let p_enc = tomoz_encode_with_profile(samples.as_ptr(), samples.len(), 2, 8, 8, 16, 1, 0, 0, 1, code);
+                assert!(!p_enc.is_null());
+                let p_enc_len = tomoz_result_len();
+                let p_dec = tomoz_decode(p_enc, p_enc_len, 0, 0);
+                assert!(!p_dec.is_null());
+                let p_dec_len = tomoz_result_len();
+                assert_eq!(&std::slice::from_raw_parts(p_dec, p_dec_len)[20..], &samples[..]);
+                tomoz_free(p_dec, p_dec_len);
+                tomoz_free(p_enc, p_enc_len);
+            }
             let error = || {
                 std::str::from_utf8(std::slice::from_raw_parts(tomoz_error(), tomoz_error_len())).unwrap().to_owned()
             };
+            assert!(tomoz_encode_with_profile(samples.as_ptr(), samples.len(), 2, 8, 8, 16, 1, 0, 0, 1, 99).is_null());
+            assert!(error().contains("unknown profile"), "{}", error());
             assert!(tomoz_decode(b"nope".as_ptr(), 4, 0, 0).is_null());
             assert!(error().contains("not a Tomoz"), "{}", error());
             assert!(tomoz_encode(samples.as_ptr(), 3, 1, 1, 1, 16, 0, 0, 0, 1).is_null());

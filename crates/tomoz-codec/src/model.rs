@@ -255,6 +255,59 @@ fn encode(kind: ModelKind, name: &str, out_shift: u8, network: &Network, priors:
     Ok(out)
 }
 
+/// Built-in predictor profiles trading speed against compression ratio.
+///
+/// Every profile writes standard version-1 `.tmz` containers identified by
+/// model content hash, so any decoder using [`ModelSet::builtin_registry`]
+/// decodes containers from all profiles automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// Lightweight predictor for maximum CPU throughput on both encode and
+    /// decode while still outperforming 2-D DICOM standards on volumes.
+    Fast,
+    /// Default TZ1 predictor (`48×48` MLP), bit-identical to the released
+    /// v0.1/v0.2 models and conformance vectors.
+    #[default]
+    Balanced,
+    /// Higher-capacity predictor trained with expanded 2-D sampling and
+    /// multi-spacing thick-slice augmentation for maximum compression.
+    Max,
+}
+
+impl Profile {
+    /// All built-in profiles in ascending order of model capacity.
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Balanced, Self::Max];
+
+    /// Canonical lowercase name (`"fast"`, `"balanced"`, `"max"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Profile {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Self::Fast),
+            "balanced" | "default" => Ok(Self::Balanced),
+            "max" | "best" => Ok(Self::Max),
+            _ => Err(Error::Model(format!("unknown profile {s:?} (expected fast, balanced or max)"))),
+        }
+    }
+}
+
 /// The pair of models a volume is coded with.
 #[derive(Clone, Debug)]
 pub struct ModelSet {

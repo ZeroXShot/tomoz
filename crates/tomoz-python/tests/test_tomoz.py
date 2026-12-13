@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 import tomoz
 
 
@@ -45,6 +44,20 @@ def test_models_role_validation():
     assert tomoz.Models(m2, m3).ids[0] != ""
     with pytest.raises(ValueError):
         tomoz.Models(m3, m2)
+
+
+def test_profiles():
+    v = (np.arange(4 * 24 * 24) % 4096).astype(np.uint16).reshape(4, 24, 24)
+    seen = set()
+    for profile in ("fast", "balanced", "max"):
+        data = tomoz.encode(v, profile=profile)
+        info = tomoz.info(data)
+        seen.add((info["model_2d"], info["model_3d"]))
+        assert np.array_equal(tomoz.decode(data), v)
+        assert tomoz.builtin_models(profile=profile)["3d"] == tomoz.builtin_models(profile)["3d"]
+    assert len(seen) == 3
+    with pytest.raises(ValueError):
+        tomoz.encode(v, profile="invalid")
 
 
 def test_errors():

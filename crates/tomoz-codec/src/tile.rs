@@ -175,7 +175,7 @@ pub(crate) fn trace<S: Sample>(
 ) -> Vec<Option<(i64, i64)>> {
     let mut pass =
         TracePass { samples, vol_height, vol_width, geom, offset, rank, trace: Vec::with_capacity(geom.samples()) };
-    let _ = run(&mut pass, geom, models, max_value, |_| {});
+    let _ = run(&mut pass, geom, models, max_value, |_, _, _| {});
     pass.trace
 }
 
@@ -203,20 +203,22 @@ fn code_escaped<P: Pass>(
 ) -> Result<i32, Error> {
     let r = work.ctx.r[x];
     let a4 = work.ctx.a4[x];
-    let inv = pixel_context(kind, cur, prev, (y, x), r, a4, &mut work.single_in);
+    let (inv, log_a4) = pixel_context(kind, cur, prev, (y, x), r, a4, &mut work.single_in);
     model.network().forward(&work.single_in, 1, &mut work.scratch, &mut work.single_out);
     let nr = near(near_vals, r, inv);
-    let (mu16, log_scale8) = head(&work.single_out, r, a4, nr, model.out_shift(), max_value);
+    let (mu16, log_scale8) = head(&work.single_out, r, a4, log_a4, nr, model.out_shift(), max_value);
     pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)
 }
 
-/// Runs a pass over the tile; `sink` receives every sample in raster order.
+/// Runs a pass over the tile; `row_sink` receives each completed row `(z, y, &[u16])`
+/// of mapped samples once the row finishes coding (keeping unmapping, bounds checks
+/// and CRC-32C out of the per-pixel entropy loop).
 fn run<P: Pass>(
     pass: &mut P,
     geom: TileGeom,
     models: &ModelSet,
     max_value: i64,
-    mut sink: impl FnMut(i32),
+    mut row_sink: impl FnMut(usize, usize, &[u16]),
 ) -> Result<(), Error> {
     let (w, h) = (geom.width, geom.height);
     let mut cur = Plane::try_new(w, h)?;
@@ -267,7 +269,6 @@ fn run<P: Pass>(
                             let ctx = residual::flat_context(three_d, previous_was_flat);
                             if pass.flat(state, ctx, z, y, x, west) {
                                 cur.row_slice_mut(y)[x] = west as u16;
-                                sink(west);
                                 www = ww;
                                 ww = west;
                                 previous_was_flat = true;
@@ -288,7 +289,6 @@ fn run<P: Pass>(
                             &mut work,
                         )?;
                         cur.row_slice_mut(y)[x] = v as u16;
-                        sink(v);
                         www = ww;
                         ww = west;
                         west = v;
@@ -304,7 +304,7 @@ fn run<P: Pass>(
                     code_flat_only_range!(0..lo);
                     let row_dst = &mut cur.row_slice_mut(y)[lo..hi];
                     let pred_chunks = work.out.as_chunks::<OUTPUTS>().0;
-                    for ((((((slot, dst_cell), pred_out), &flat_val), &r), &a4), &inv) in row_dst
+                    for (((((((slot, dst_cell), pred_out), &flat_val), &r), &a4), &inv), &log_a4) in row_dst
                         .iter_mut()
                         .enumerate()
                         .zip(pred_chunks)
@@ -312,13 +312,13 @@ fn run<P: Pass>(
                         .zip(&work.ctx.r[lo..hi])
                         .zip(&work.ctx.a4[lo..hi])
                         .zip(&work.ctx.inv[lo..hi])
+                        .zip(&work.ctx.log_a4[lo..hi])
                     {
                         let x = lo + slot;
                         if flat_val >= 0 && flat_val == west && (three_d || ww == west) {
                             let ctx = residual::flat_context(three_d, previous_was_flat);
                             if pass.flat(state, ctx, z, y, x, west) {
                                 *dst_cell = west as u16;
-                                sink(west);
                                 www = ww;
                                 ww = west;
                                 previous_was_flat = true;
@@ -327,10 +327,9 @@ fn run<P: Pass>(
                         }
                         previous_was_flat = false;
                         let nr = near([west, ww, www], r, inv);
-                        let (mu16, log_scale8) = head(pred_out, r, a4, nr, out_shift, max_value);
+                        let (mu16, log_scale8) = head(pred_out, r, a4, i64::from(log_a4), nr, out_shift, max_value);
                         let v = pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?;
                         *dst_cell = v as u16;
-                        sink(v);
                         www = ww;
                         ww = west;
                         west = v;
@@ -348,14 +347,21 @@ fn run<P: Pass>(
                             let pred_out = &work.out.as_chunks::<OUTPUTS>().0[slot];
                             let r = work.ctx.r[x];
                             let nr = near([west, ww, www], r, work.ctx.inv[x]);
-                            let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
+                            let (mu16, log_scale8) = head(
+                                pred_out,
+                                r,
+                                work.ctx.a4[x],
+                                i64::from(work.ctx.log_a4[x]),
+                                nr,
+                                out_shift,
+                                max_value,
+                            );
                             pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?
                         } else {
                             if flat_val == west && (three_d || ww == west) {
                                 let ctx = residual::flat_context(three_d, previous_was_flat);
                                 if pass.flat(state, ctx, z, y, x, west) {
                                     cur.row_slice_mut(y)[x] = west as u16;
-                                    sink(west);
                                     www = ww;
                                     ww = west;
                                     previous_was_flat = true;
@@ -377,7 +383,6 @@ fn run<P: Pass>(
                             )?
                         };
                         cur.row_slice_mut(y)[x] = v as u16;
-                        sink(v);
                         www = ww;
                         ww = west;
                         west = v;
@@ -385,6 +390,7 @@ fn run<P: Pass>(
                 }
             }
             cur.end_row(y);
+            row_sink(z, y, cur.row_slice(y as isize, 0));
         }
         cur.replicate();
         std::mem::swap(&mut p2, &mut p1);
@@ -417,19 +423,20 @@ pub(crate) fn encode<S: Sample>(
         offset,
         rank,
     };
-    run(&mut pass, geom, models, max_value, |_| {})?;
+    run(&mut pass, geom, models, max_value, |_, _, _| {})?;
     Ok(pass.enc.finish())
 }
 
-/// Decodes a tile, delivering each mapped sample in raster order to `sink`.
-pub(crate) fn decode_with(
+/// Decodes a tile, delivering each completed row `(z, y, &[u16])` of mapped
+/// samples to `row_sink`.
+pub(crate) fn decode_rows_with(
     bytes: &[u8],
     geom: TileGeom,
     models: &ModelSet,
     max_value: i64,
-    sink: impl FnMut(i32),
+    row_sink: impl FnMut(usize, usize, &[u16]),
 ) -> Result<(), Error> {
     let mut pass = DecodePass { dec: Decoder::new(bytes), max_value };
-    run(&mut pass, geom, models, max_value, sink)?;
+    run(&mut pass, geom, models, max_value, row_sink)?;
     pass.dec.finish().map_err(|_| Error::Corrupt("tile stream does not end where expected"))
 }

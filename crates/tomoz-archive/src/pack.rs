@@ -67,7 +67,7 @@ pub struct PackReport {
 }
 
 /// A codable instance waiting for its stack (pixel bytes are extracted
-/// one stack at a time so all stacks' `Vec<i32>` samples are never resident
+/// one stack at a time so all stacks' 16-bit samples are never resident
 /// simultaneously).
 struct Codable {
     index: usize,

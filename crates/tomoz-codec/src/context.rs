@@ -146,6 +146,8 @@ pub(crate) struct RowContext {
     pub a4: Vec<i32>,
     /// `2^22 / a4`.
     pub inv: Vec<i32>,
+    /// `ilog2_8_u32(a4) - 16`, shared between network input packing and `head`.
+    pub log_a4: Vec<i8>,
     /// `v >= 0` when the rows above (and the previous slice) agree on `v`
     /// around the sample: the sample is in a flat region if its left
     /// neighbour (and, in 2-D, the one before) also equals `v`. `-1`
@@ -169,6 +171,9 @@ impl RowContext {
                 buf.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
                 buf.resize(width, 0);
             }
+            self.log_a4.clear();
+            self.log_a4.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
+            self.log_a4.resize(width, 0);
             self.non_flat.clear();
             self.non_flat.try_reserve_exact(width).map_err(|_| Error::TooLarge(width))?;
             self.stride = stride;
@@ -316,15 +321,21 @@ fn pack_range(
             }
         }
         if far_3d.is_some() {
-            for (dst_b, &a4) in cols1[13].iter_mut().zip(&out.a4[x..x + 16]) {
-                *dst_b = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+            for ((dst_b, dst_log), &a4) in cols1[13].iter_mut().zip(&mut out.log_a4[x..x + 16]).zip(&out.a4[x..x + 16])
+            {
+                let la = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+                *dst_b = la;
+                *dst_log = la;
             }
             let dst = &mut out.inputs[dst_row * stride..(dst_row + 16) * stride];
             tomoz_nn::transpose_16x16_into(&cols0, dst, stride);
             tomoz_nn::transpose_16x16_into(&cols1, &mut dst[16..], stride);
         } else {
-            for (dst_b, &a4) in cols0[11].iter_mut().zip(&out.a4[x..x + 16]) {
-                *dst_b = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+            for ((dst_b, dst_log), &a4) in cols0[11].iter_mut().zip(&mut out.log_a4[x..x + 16]).zip(&out.a4[x..x + 16])
+            {
+                let la = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+                *dst_b = la;
+                *dst_log = la;
             }
             let dst = &mut out.inputs[dst_row * stride..(dst_row + 16) * stride];
             tomoz_nn::transpose_16x16_into(&cols0, dst, stride);
@@ -357,7 +368,9 @@ fn pack_range(
                 k += 1;
             }
         }
-        row[k] = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+        let la = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+        row[k] = la;
+        out.log_a4[x] = la;
         x += 1;
         dst_row += 1;
     }
@@ -382,27 +395,39 @@ pub(crate) fn row_context(
     let prev = if kind == ModelKind::ThreeD { prev } else { None };
     if let Some((p1, _)) = prev {
         let (p, pn) = (p1.row_slice(y, 0), p1.row_slice(y - 1, 0));
-        for x in 0..w {
-            let (n, nn, nw, ne, p, pn) = (
-                i32::from(n[x]),
-                i32::from(nn[x]),
-                i32::from(nw[x]),
-                i32::from(ne[x]),
-                i32::from(p[x]),
-                i32::from(pn[x]),
-            );
-            out.r[x] = median3(n, p, n + p - pn);
+        for ((((((((dst_r, dst_a4), dst_flat), &nv), &nnv), &nwv), &nev), &pv), &pnv) in out.r[..w]
+            .iter_mut()
+            .zip(&mut out.a4[..w])
+            .zip(&mut out.flat[..w])
+            .zip(&n[..w])
+            .zip(&nn[..w])
+            .zip(&nw[..w])
+            .zip(&ne[..w])
+            .zip(&p[..w])
+            .zip(&pn[..w])
+        {
+            let (n, nn, nw, ne, p, pn) =
+                (i32::from(nv), i32::from(nnv), i32::from(nwv), i32::from(nev), i32::from(pv), i32::from(pnv));
+            *dst_r = median3(n, p, n + p - pn);
             let act = ((n - nw).abs() + (n - ne).abs() + (nn - n).abs() + (p - pn).abs() + (n - pn).abs()) as u32;
-            out.a4[x] = ((4 * act) / 5).max(2) as i32 + 2;
-            out.flat[x] = if n == nw && n == ne && n == p { n } else { -1 };
+            *dst_a4 = ((4 * act) / 5).max(2) as i32 + 2;
+            *dst_flat = if ((n ^ nw) | (n ^ ne) | (n ^ p)) == 0 { n } else { -1 };
         }
     } else {
-        for x in 0..w {
-            let (n, nn, nw, ne) = (i32::from(n[x]), i32::from(nn[x]), i32::from(nw[x]), i32::from(ne[x]));
-            out.r[x] = n;
+        for ((((((dst_r, dst_a4), dst_flat), &nv), &nnv), &nwv), &nev) in out.r[..w]
+            .iter_mut()
+            .zip(&mut out.a4[..w])
+            .zip(&mut out.flat[..w])
+            .zip(&n[..w])
+            .zip(&nn[..w])
+            .zip(&nw[..w])
+            .zip(&ne[..w])
+        {
+            let (n, nn, nw, ne) = (i32::from(nv), i32::from(nnv), i32::from(nwv), i32::from(nev));
+            *dst_r = n;
             let act = ((n - nw).abs() + (n - ne).abs() + (nn - n).abs()) as u32;
-            out.a4[x] = ((4 * act) / 3).max(2) as i32 + 2;
-            out.flat[x] = if n == nw && n == ne { n } else { -1 };
+            *dst_a4 = ((4 * act) / 3).max(2) as i32 + 2;
+            *dst_flat = if ((n ^ nw) | (n ^ ne)) == 0 { n } else { -1 };
         }
     }
     let Some(lo) = out.flat.iter().position(|&f| f < 0) else {
@@ -447,7 +472,9 @@ pub(crate) fn row_context(
                     k += 1;
                 }
             }
-            row[k] = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+            let la = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
+            row[k] = la;
+            out.log_a4[x] = la;
         }
         Ok((RowBatch::Sparse, nf))
     }
@@ -455,7 +482,7 @@ pub(crate) fn row_context(
 
 /// Computes the network inputs for a single candidate-flat pixel `(y, x)` that
 /// ended up needing a prediction (flat-region boundary or escape). Returns
-/// `inv = 2^22 / a4`.
+/// `(inv = 2^22 / a4, log_a4 = ilog2_8_u32(a4) - 16)`.
 #[inline]
 pub(crate) fn pixel_context(
     kind: ModelKind,
@@ -465,7 +492,7 @@ pub(crate) fn pixel_context(
     r: i32,
     a4: i32,
     out: &mut [i8],
-) -> i32 {
+) -> (i32, i64) {
     let inv = inv_of(a4);
     let hi = (inv as u32) >> 16;
     let lo = (inv as u32) & 0xFFFF;
@@ -487,8 +514,9 @@ pub(crate) fn pixel_context(
             k += 1;
         }
     }
-    out[k] = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
-    inv
+    let log_a4 = ilog2_8_u32(a4 as u32) - 16;
+    out[k] = log_a4.clamp(-127, 127) as i8;
+    (inv, log_a4)
 }
 
 /// Left neighbours relative to `r` in units of A/256, within ±4096.
@@ -504,6 +532,7 @@ pub(crate) fn head(
     out: &[i32; crate::model::OUTPUTS],
     r: i32,
     a4: i32,
+    log_a4: i64,
     near: [i64; 3],
     out_shift: u8,
     max_value: i64,
@@ -511,11 +540,14 @@ pub(crate) fn head(
     let (r, a4_i64) = (i64::from(r), i64::from(a4));
     let [o0, o1, o2, o3, o4, o5] = out.map(i64::from);
     let s = u32::from(out_shift);
-    let m = ((o0 << 8) + o1 * near[0] + o2 * near[1] + o3 * near[2]).clamp(-(1 << 40), 1 << 40);
+    // Compute the terms independent of `west` (`near[0]`) first so the decode
+    // loop's serial critical path on `west` only adds `o1 * near[0]`.
+    let base = (o0 << 8) + o2 * near[1] + o3 * near[2];
+    let m = (base + o1 * near[0]).clamp(-(1 << 40), 1 << 40);
     let mu16 = (16 * r + ((a4_i64 * m + (1 << (s + 3))) >> (s + 4))).clamp(0, 16 * max_value);
     let lg_w8 = ilog2_8_u32(256 + near[0].unsigned_abs() as u32) - 64;
     let ls8 = (8 * o4 + o5 * lg_w8 + (1 << (s - 1))) >> s;
-    (mu16, ilog2_8_u32(a4 as u32) - 16 + ls8)
+    (mu16, log_a4 + ls8)
 }
 
 #[cfg(test)]

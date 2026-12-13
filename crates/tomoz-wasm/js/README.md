@@ -23,8 +23,11 @@ const { depth, height, width, data } = tomoz.decode(bytes); // data: Int16Array 
 // Or only slices [40, 42): decodes just the tiles that hold them.
 const part = tomoz.decode(bytes, { slices: [40, 42] });
 
-// Encoding (tiles of 16 slices × 512 rows here):
-const container = tomoz.encode({ depth, height, width, bits: 12, signed: true, data }, { slab: 16 });
+// Encoding (tiles of 16 slices × 512 rows, optional profile: "fast" | "balanced" | "max"):
+const container = tomoz.encode(
+  { depth, height, width, bits: 12, signed: true, data },
+  { slab: 16, profile: "balanced" },
+);
 ```
 
 `load()` also accepts a URL, a `Response`, bytes or a compiled

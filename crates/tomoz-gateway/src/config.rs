@@ -76,6 +76,29 @@ pub enum AuthMode {
     None,
 }
 
+/// Predictor profile used when compacting series into Tomoz archives.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionProfile {
+    /// Lightweight predictor for maximum throughput.
+    Fast,
+    /// Default TZ1 predictor (`48×48` MLP).
+    #[default]
+    Balanced,
+    /// Higher-capacity predictor for maximum compression.
+    Max,
+}
+
+impl From<CompactionProfile> for tomoz_codec::Profile {
+    fn from(p: CompactionProfile) -> Self {
+        match p {
+            CompactionProfile::Fast => Self::Fast,
+            CompactionProfile::Balanced => Self::Balanced,
+            CompactionProfile::Max => Self::Max,
+        }
+    }
+}
+
 /// When and how series are compacted into archives.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -95,6 +118,8 @@ pub struct CompactionConfig {
     /// Slices per tile in archives (smaller tiles make single-object reads
     /// cheaper; larger ones compress slightly better).
     pub slab: u16,
+    /// Built-in predictor profile (`fast`, `balanced` or `max`).
+    pub profile: CompactionProfile,
 }
 
 impl Default for CompactionConfig {
@@ -107,6 +132,7 @@ impl Default for CompactionConfig {
             workers: 1,
             zstd_level: 19,
             slab: 16,
+            profile: CompactionProfile::Balanced,
         }
     }
 }
@@ -262,11 +288,13 @@ mod tests {
             .unwrap();
         let env = [
             ("TOMOZ__COMPACTION__QUIET_SECONDS".to_owned(), "5".to_owned()),
+            ("TOMOZ__COMPACTION__PROFILE".to_owned(), "fast".to_owned()),
             ("TOMOZ__REGION".to_owned(), "eu-west-1".to_owned()),
         ];
         let c = Config::load(Some(&file), env).unwrap();
         assert_eq!(c.data_dir, PathBuf::from("/srv/tomoz"));
         assert_eq!(c.compaction.quiet_seconds, 5);
+        assert_eq!(c.compaction.profile, CompactionProfile::Fast);
         assert_eq!(c.region, "eu-west-1");
         assert_eq!(c.auth.mode, AuthMode::None);
     }
@@ -279,5 +307,15 @@ mod tests {
         assert!(Config::load(Some(&file), []).is_err());
         assert!(Config::load(None, []).is_err(), "sigv4 without credentials");
         assert!(Config::load(None, [("TOMOZ__AUTH__MODE".to_owned(), "none".to_owned())]).is_ok());
+        assert!(
+            Config::load(
+                None,
+                [
+                    ("TOMOZ__AUTH__MODE".to_owned(), "none".to_owned()),
+                    ("TOMOZ__COMPACTION__PROFILE".to_owned(), "turbo".to_owned()),
+                ]
+            )
+            .is_err()
+        );
     }
 }

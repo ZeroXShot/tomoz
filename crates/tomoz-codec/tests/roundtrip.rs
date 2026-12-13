@@ -4,7 +4,7 @@
 
 use proptest::prelude::*;
 use tomoz_codec::{
-    DecodeOptions, EncodeOptions, Error, ModelSet, Volume, decode, decode_slices, encode, inspect, value_range,
+    DecodeOptions, EncodeOptions, Error, ModelSet, Profile, Volume, decode, decode_slices, encode, inspect, value_range,
 };
 
 fn models() -> &'static ModelSet {
@@ -164,6 +164,35 @@ fn builtin_models_are_the_released_ones() {
     assert_eq!(m.two_d.id().to_string(), "78f954e342dbbd3eef09fc52ab780e42");
     assert_eq!(m.three_d.id().to_string(), "fe411d9822c41fac88240c959e0e48ea");
     assert_eq!((m.two_d.name(), m.three_d.name()), ("tz1-2d-h48x48", "tz1-3d-h48x48"));
+
+    let fast = ModelSet::for_profile(Profile::Fast);
+    assert_eq!(fast.two_d.id().to_string(), "5699566c1a2a843a532bd57c8c553f3d");
+    assert_eq!(fast.three_d.id().to_string(), "5beca8a24830dff2455dbd14d24f98db");
+    assert_eq!((fast.two_d.name(), fast.three_d.name()), ("tz1-fast-2d-h16", "tz1-fast-3d-h16"));
+
+    let max = ModelSet::for_profile(Profile::Max);
+    assert_eq!(max.two_d.id().to_string(), "7f0c4d92168e4efa611a18fd7a19e31e");
+    assert_eq!(max.three_d.id().to_string(), "73ddd2d46b7276035bfe3d8261f9e75a");
+    assert_eq!((max.two_d.name(), max.three_d.name()), ("tz1-max-2d-h96x96", "tz1-max-3d-h96x96"));
+}
+
+#[test]
+fn builtin_profiles_roundtrip_with_shared_registry() {
+    let v = structured(4, 24, 24, 12, true, 17);
+    let registry = ModelSet::builtin_registry();
+    assert_eq!(registry.len(), Profile::ALL.len() * 2);
+    let mut ids = std::collections::HashSet::new();
+    for profile in Profile::ALL {
+        let parsed: Profile = profile.as_str().parse().unwrap();
+        assert_eq!(parsed, profile);
+        let bytes = encode(&v, &EncodeOptions::with_profile(profile)).unwrap();
+        let h = inspect(&bytes).unwrap();
+        ids.insert((h.model_2d, h.model_3d));
+        let back = decode(&bytes, &DecodeOptions::with_registry(&registry)).unwrap();
+        assert_eq!(back, v, "profile {profile}");
+    }
+    assert_eq!(ids.len(), Profile::ALL.len());
+    assert!("invalid".parse::<Profile>().is_err());
 }
 
 #[test]

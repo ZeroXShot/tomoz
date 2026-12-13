@@ -83,4 +83,18 @@ describe("api", () => {
     const container = other.encode({ depth: 1, height: 1, width: 1, bits: 1, data: [1] });
     assert.deepEqual(Array.from(tomoz.decode(container).data), [1]);
   });
+
+  test("supports fast, balanced and max profiles", () => {
+    const volume = phantom({ depth: 4, height: 24, width: 24, bits: 12, signed: true, seed: 11, noise: 40, step: 1 });
+    const ids = new Set();
+    for (const profile of ["fast", "balanced", "max"]) {
+      const container = tomoz.encode(volume, { profile });
+      const info = tomoz.info(container);
+      ids.add(`${info.model2d}:${info.model3d}`);
+      const decoded = tomoz.decode(container);
+      assert.deepEqual(decoded.data, volume.data);
+    }
+    assert.equal(ids.size, 3);
+    assert.throws(() => tomoz.encode(volume, { profile: "unknown" }), RangeError);
+  });
 });

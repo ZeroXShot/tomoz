@@ -8,11 +8,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Profile, Volume};
 
 #[derive(Parser)]
 #[command(name = "tomoz", version, about = "Learned lossless compression for medical image volumes")]
 struct Cli {
+    /// Built-in predictor profile (fast, balanced, max).
+    #[arg(long, global = true, value_name = "PROFILE")]
+    profile: Option<String>,
     /// Model files (TZM1) to use instead of, and in addition to, the built-in models.
     #[arg(long, global = true, value_name = "FILE")]
     model: Vec<PathBuf>,
@@ -128,10 +131,13 @@ fn main() {
 }
 
 /// Models used for encoding and the registry used for decoding.
-fn models(paths: &[PathBuf]) -> Result<(ModelSet, Vec<Model>)> {
-    let builtin = ModelSet::builtin();
-    let mut registry = vec![builtin.two_d.clone(), builtin.three_d.clone()];
-    let mut set = builtin;
+fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(ModelSet, Vec<Model>)> {
+    let profile = match profile {
+        Some(name) => name.parse::<Profile>().map_err(anyhow::Error::msg)?,
+        None => Profile::Balanced,
+    };
+    let mut set = ModelSet::for_profile(profile);
+    let mut registry = ModelSet::builtin_registry();
     for p in paths {
         let m = Model::from_bytes(&fs::read(p).with_context(|| format!("reading {}", p.display()))?)
             .with_context(|| format!("loading model {}", p.display()))?;
@@ -199,7 +205,8 @@ fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
 
 #[allow(clippy::print_stdout)]
 fn run(cli: Cli) -> Result<()> {
-    let (set, registry) = models(&cli.model)?;
+    let explicit_models = cli.profile.is_some() || !cli.model.is_empty();
+    let (set, registry) = models(cli.profile.as_deref(), &cli.model)?;
     match cli.command {
         Command::Encode { input, output, slab, stripe, no_packing } => {
             let (volume, metadata) = read_volume(&input)?;
@@ -300,7 +307,9 @@ fn run(cli: Cli) -> Result<()> {
                         let _ = ctrl_c.await;
                     }
                 };
-                tomoz_gateway::run(config, set, shutdown).await
+                let serve_models =
+                    if explicit_models { set } else { ModelSet::for_profile(config.compaction.profile.into()) };
+                tomoz_gateway::run(config, serve_models, shutdown).await
             })?;
         }
         Command::Bench { input, repeat, threads, json } => {

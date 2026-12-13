@@ -137,11 +137,16 @@ impl Encoder {
     /// Codes `bit` with `model` and updates the model.
     #[inline]
     pub fn encode_bit(&mut self, model: &mut BitModel, bit: bool) {
-        let p0 = model.p0();
+        let bound = (self.range >> PROB_BITS) * model.p0();
         if bit {
-            self.encode_interval(p0, PROB_ONE, PROB_BITS);
+            self.low += u64::from(bound);
+            self.range -= bound;
         } else {
-            self.encode_interval(0, p0, PROB_BITS);
+            self.range = bound;
+        }
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
         }
         model.update(bit);
     }
@@ -158,8 +163,15 @@ impl Encoder {
             return;
         }
         if bits <= MAX_BYPASS {
-            let v = value & ((1 << bits) - 1);
-            self.encode_interval(v, v + 1, bits);
+            let r = self.range >> bits;
+            let mask = (1u32 << bits) - 1;
+            let v = value & mask;
+            self.low += u64::from(r * v);
+            self.range = if v == mask { self.range - r * v } else { r };
+            while self.range < TOP {
+                self.range <<= 8;
+                self.shift_low();
+            }
             return;
         }
         let mut rem = bits;
@@ -278,7 +290,7 @@ impl<'a> Decoder<'a> {
         }
         if bits <= MAX_BYPASS {
             let r = self.range >> bits;
-            let mask = (1 << bits) - 1;
+            let mask = (1u32 << bits) - 1;
             let v = (self.code / r).min(mask);
             self.code -= r * v;
             self.range = if v == mask { self.range - r * v } else { r };

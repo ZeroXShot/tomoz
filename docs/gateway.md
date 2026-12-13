@@ -161,6 +161,7 @@ interval_seconds = 10
 workers = 1
 zstd_level = 19             # headers and stored files
 slab = 16                   # slices per tile: random-access granularity
+profile = "balanced"        # "fast", "balanced" (default) or "max"
 
 [cache]
 max_bytes = 536870912       # 512 MiB

@@ -37,7 +37,7 @@ mod volume;
 
 pub use container::Header;
 pub use model::{
-    FLAT_CONTEXTS, INPUTS_2D, INPUTS_3D, Model, ModelId, ModelKind, ModelRegistry, ModelSet, OUTPUTS, Priors,
+    FLAT_CONTEXTS, INPUTS_2D, INPUTS_3D, Model, ModelId, ModelKind, ModelRegistry, ModelSet, OUTPUTS, Priors, Profile,
     SIGN_CONTEXTS, TOKEN_CONTEXTS, TOKENS,
 };
 pub use volume::{MAX_BITS, Volume, value_range};
@@ -101,6 +101,12 @@ impl EncodeOptions {
     pub fn with_models(models: ModelSet) -> Self {
         Self { models, slab: 32, stripe: 512, packing: true, threads: None }
     }
+
+    /// Default tiling (32 slices × 512 rows) with a built-in predictor [`Profile`].
+    #[must_use]
+    pub fn with_profile(profile: Profile) -> Self {
+        Self::with_models(ModelSet::for_profile(profile))
+    }
 }
 
 /// Decoder settings.
@@ -138,36 +144,60 @@ fn tiles(depth: usize, height: usize, slab: usize, stripe: usize) -> Vec<(usize,
     out
 }
 
-/// Incremental CRC-32C over 16-bit little-endian sample values using a small
-/// stack buffer so tiles are checksummed as samples stream out of the decoder.
-struct SampleCrc {
-    crc: u32,
-    buf: [u8; 8192],
-    pos: usize,
-}
-
-impl SampleCrc {
-    fn new() -> Self {
-        Self { crc: 0, buf: [0u8; 8192], pos: 0 }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, original: i32) {
-        let bytes = (original as u16).to_le_bytes();
-        self.buf[self.pos] = bytes[0];
-        self.buf[self.pos + 1] = bytes[1];
-        self.pos += 2;
-        if self.pos == self.buf.len() {
-            self.crc = crc32c::crc32c_append(self.crc, &self.buf);
-            self.pos = 0;
+/// Unmaps one L1-hot decoded row `mapped` into `dst_row`, validates sample
+/// bounds when `all_in_range` is false, and folds the 16-bit LE bytes into `crc`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn unmap_row_and_crc<S: Sample>(
+    mapped: &[u16],
+    dst_row: &mut [S],
+    offset: i32,
+    table: Option<&[i32]>,
+    all_in_range: bool,
+    lo: i32,
+    hi: i32,
+    in_range: &mut bool,
+    crc: &mut u32,
+    crc_buf: &mut [u8; 8192],
+) {
+    if all_in_range {
+        match table {
+            None => {
+                for (dst, &m) in dst_row.iter_mut().zip(mapped) {
+                    *dst = S::from_i32(i32::from(m) + offset);
+                }
+            }
+            Some(t) => {
+                for (dst, &m) in dst_row.iter_mut().zip(mapped) {
+                    *dst = S::from_i32(t[usize::from(m)] + offset);
+                }
+            }
         }
-    }
-
-    fn finish(mut self) -> u32 {
-        if self.pos > 0 {
-            self.crc = crc32c::crc32c_append(self.crc, &self.buf[..self.pos]);
+    } else {
+        let mut ok = *in_range;
+        match table {
+            None => {
+                for (dst, &m) in dst_row.iter_mut().zip(mapped) {
+                    let orig = i32::from(m) + offset;
+                    ok &= orig >= lo && orig <= hi;
+                    *dst = S::from_i32(orig);
+                }
+            }
+            Some(t) => {
+                for (dst, &m) in dst_row.iter_mut().zip(mapped) {
+                    let orig = t[usize::from(m)] + offset;
+                    ok &= orig >= lo && orig <= hi;
+                    *dst = S::from_i32(orig);
+                }
+            }
         }
-        self.crc
+        *in_range = ok;
+    }
+    for chunk in dst_row.chunks(4096) {
+        for (dst, &v) in crc_buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+            *dst = v.to_le_bytes();
+        }
+        *crc = crc32c::crc32c_append(*crc, &crc_buf[..chunk.len() * 2]);
     }
 }
 
@@ -417,8 +447,20 @@ fn prepare<'a>(bytes: &'a [u8], options: &DecodeOptions<'_>) -> Result<Prepared<
 }
 
 impl Prepared<'_> {
+    fn all_in_range(&self, lo: i32, hi: i32) -> bool {
+        let off = i64::from(self.mapping.offset);
+        let (lo, hi) = (i64::from(lo), i64::from(hi));
+        match &self.mapping.table {
+            None => off >= lo && off + i64::from(self.mapping.max_mapped) <= hi,
+            Some(t) => {
+                t.first().is_none_or(|&f| off + i64::from(f) >= lo)
+                    && t.last().is_none_or(|&l| off + i64::from(l) <= hi)
+            }
+        }
+    }
+
     /// Decodes a single tile directly into a contiguous 16-bit destination slice
-    /// (unmapping samples, checking bounds and computing CRC-32C on the fly).
+    /// (unmapping samples, checking bounds and computing CRC-32C per L1-hot row).
     fn decode_tile_contiguous<S: Sample>(&self, tile_idx: usize, dst: &mut [S]) -> Result<(), Error> {
         let entry = self.header.tiles[tile_idx];
         let stream = &self.data[entry.offset as usize..(entry.offset + u64::from(entry.length)) as usize];
@@ -426,20 +468,32 @@ impl Prepared<'_> {
             return Err(Error::Checksum(format!("stream of tile {tile_idx}")));
         }
         let (z0, y0, depth, height) = self.layout[tile_idx];
-        let geom = TileGeom { z0, y0, depth, height, width: self.header.width as usize };
+        let w = self.header.width as usize;
+        let geom = TileGeom { z0, y0, depth, height, width: w };
         let max_value = i64::from(self.header.max_mapped);
         let (lo, hi) = value_range(self.header.bits, self.header.signed);
-        let mut crc = SampleCrc::new();
-        let mut idx = 0usize;
+        let all_in_range = self.all_in_range(lo, hi);
+        let offset = self.mapping.offset;
+        let table = self.mapping.table.as_deref();
+        let mut crc = 0u32;
+        let mut crc_buf = [0u8; 8192];
         let mut in_range = true;
-        tile::decode_with(stream, geom, &self.models, max_value, |mapped| {
-            let orig = self.mapping.unmap_value(mapped);
-            in_range &= orig >= lo && orig <= hi;
-            dst[idx] = S::from_i32(orig);
-            idx += 1;
-            crc.push(orig);
+        tile::decode_rows_with(stream, geom, &self.models, max_value, |z, y, row| {
+            let start = (z * height + y) * w;
+            unmap_row_and_crc(
+                row,
+                &mut dst[start..start + w],
+                offset,
+                table,
+                all_in_range,
+                lo,
+                hi,
+                &mut in_range,
+                &mut crc,
+                &mut crc_buf,
+            );
         })?;
-        if crc.finish() != entry.samples_crc {
+        if crc != entry.samples_crc {
             return Err(Error::Checksum(format!("samples of tile {tile_idx}")));
         }
         if !in_range {
@@ -461,27 +515,28 @@ impl Prepared<'_> {
         let geom = TileGeom { z0, y0, depth, height, width: w };
         let max_value = i64::from(self.header.max_mapped);
         let (lo, hi) = value_range(self.header.bits, self.header.signed);
-        let mut crc = SampleCrc::new();
+        let all_in_range = self.all_in_range(lo, hi);
+        let offset = self.mapping.offset;
+        let table = self.mapping.table.as_deref();
+        let mut crc = 0u32;
+        let mut crc_buf = [0u8; 8192];
         let mut in_range = true;
-        let mut z = 0usize;
-        let mut y = 0usize;
-        let mut x = 0usize;
-        tile::decode_with(stream, geom, &self.models, max_value, |mapped| {
-            let orig = self.mapping.unmap_value(mapped);
-            in_range &= orig >= lo && orig <= hi;
-            slab_dst[(z * h + y0 + y) * w + x] = S::from_i32(orig);
-            crc.push(orig);
-            x += 1;
-            if x == w {
-                x = 0;
-                y += 1;
-                if y == height {
-                    y = 0;
-                    z += 1;
-                }
-            }
+        tile::decode_rows_with(stream, geom, &self.models, max_value, |z, y, row| {
+            let start = (z * h + y0 + y) * w;
+            unmap_row_and_crc(
+                row,
+                &mut slab_dst[start..start + w],
+                offset,
+                table,
+                all_in_range,
+                lo,
+                hi,
+                &mut in_range,
+                &mut crc,
+                &mut crc_buf,
+            );
         })?;
-        if crc.finish() != entry.samples_crc {
+        if crc != entry.samples_crc {
             return Err(Error::Checksum(format!("samples of tile {tile_idx}")));
         }
         if !in_range {
@@ -622,20 +677,54 @@ pub fn decode_slices(
 }
 
 impl ModelSet {
-    /// The models released with this version of Tomoz (TZ1, in `models/`):
-    /// trained on public CT, MR, PET and radiography collections that are
+    /// The default built-in models ([`Profile::Balanced`], TZ1 `48×48` in
+    /// `models/`): trained on public CT, MR, PET and radiography collections
     /// disjoint from the evaluation data (see `models/README.md`).
     #[must_use]
     pub fn builtin() -> Self {
-        static BUILTIN: std::sync::OnceLock<ModelSet> = std::sync::OnceLock::new();
-        BUILTIN
-            .get_or_init(|| Self {
+        Self::for_profile(Profile::Balanced)
+    }
+
+    /// The built-in model pair for `profile` (`fast`, `balanced` or `max`).
+    #[must_use]
+    pub fn for_profile(profile: Profile) -> Self {
+        static FAST: std::sync::OnceLock<ModelSet> = std::sync::OnceLock::new();
+        static BALANCED: std::sync::OnceLock<ModelSet> = std::sync::OnceLock::new();
+        static MAX: std::sync::OnceLock<ModelSet> = std::sync::OnceLock::new();
+        match profile {
+            Profile::Fast => FAST.get_or_init(|| Self {
+                two_d: Model::from_bytes(include_bytes!("../models/tz1-fast-2d.tzm"))
+                    .expect("the built-in fast 2-D model is valid"),
+                three_d: Model::from_bytes(include_bytes!("../models/tz1-fast-3d.tzm"))
+                    .expect("the built-in fast 3-D model is valid"),
+            }),
+            Profile::Balanced => BALANCED.get_or_init(|| Self {
                 two_d: Model::from_bytes(include_bytes!("../models/tz1-2d.tzm"))
                     .expect("the built-in 2-D model is valid"),
                 three_d: Model::from_bytes(include_bytes!("../models/tz1-3d.tzm"))
                     .expect("the built-in 3-D model is valid"),
-            })
-            .clone()
+            }),
+            Profile::Max => MAX.get_or_init(|| Self {
+                two_d: Model::from_bytes(include_bytes!("../models/tz1-max-2d.tzm"))
+                    .expect("the built-in max 2-D model is valid"),
+                three_d: Model::from_bytes(include_bytes!("../models/tz1-max-3d.tzm"))
+                    .expect("the built-in max 3-D model is valid"),
+            }),
+        }
+        .clone()
+    }
+
+    /// A registry holding every built-in model across all [`Profile`]s so a
+    /// decoder handles `fast`, `balanced` and `max` containers transparently.
+    #[must_use]
+    pub fn builtin_registry() -> Vec<Model> {
+        let mut out = Vec::with_capacity(Profile::ALL.len() * 2);
+        for p in Profile::ALL {
+            let set = Self::for_profile(p);
+            out.push(set.two_d);
+            out.push(set.three_d);
+        }
+        out
     }
 
     /// Models whose networks output zeros: every sample is predicted by the

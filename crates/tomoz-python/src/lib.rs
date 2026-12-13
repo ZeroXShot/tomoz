@@ -8,7 +8,7 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods}
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelKind, ModelSet, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelKind, ModelSet, Profile, Volume};
 
 /// A pair of predictor models (2-D and 3-D).
 #[pyclass(name = "Models", module = "tomoz", frozen, skip_from_py_object)]
@@ -44,13 +44,16 @@ impl PyModels {
     }
 }
 
-fn models(m: Option<&PyModels>) -> ModelSet {
-    m.map_or_else(ModelSet::builtin, |m| m.set.clone())
+fn parse_profile(profile: &str) -> PyResult<Profile> {
+    profile.parse().map_err(codec_err)
+}
+
+fn models(profile: &str, m: Option<&PyModels>) -> PyResult<ModelSet> {
+    if let Some(m) = m { Ok(m.set.clone()) } else { Ok(ModelSet::for_profile(parse_profile(profile)?)) }
 }
 
 fn registry(m: Option<&PyModels>) -> Vec<Model> {
-    let builtin = ModelSet::builtin();
-    let mut out = vec![builtin.two_d, builtin.three_d];
+    let mut out = ModelSet::builtin_registry();
     if let Some(m) = m {
         out.push(m.set.two_d.clone());
         out.push(m.set.three_d.clone());
@@ -121,9 +124,10 @@ fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
 /// Compresses a volume (2-D or 3-D array of uint8, int8, uint16 or int16).
 ///
 /// `bits` declares the significant bits (default: the width of the dtype);
-/// `metadata` is stored verbatim in the container.
+/// `metadata` is stored verbatim in the container; `profile` selects a
+/// built-in predictor (`"fast"`, `"balanced"` or `"max"`).
 #[pyfunction]
-#[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, models=None, threads=None))]
+#[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, profile="balanced", models=None, threads=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -133,11 +137,13 @@ fn encode<'py>(
     stripe: u16,
     packing: bool,
     metadata: Option<&[u8]>,
+    profile: &str,
     models: Option<&PyModels>,
     threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let volume = to_volume(array, bits)?;
-    let options = EncodeOptions { slab, stripe, packing, threads, ..EncodeOptions::with_models(self::models(models)) };
+    let set = self::models(profile, models)?;
+    let options = EncodeOptions { slab, stripe, packing, threads, ..EncodeOptions::with_models(set) };
     let metadata = metadata.unwrap_or_default().to_vec();
     let bytes = py.detach(|| tomoz_codec::encode_with_metadata(&volume, &metadata, &options)).map_err(codec_err)?;
     Ok(PyBytes::new(py, &bytes))
@@ -220,18 +226,18 @@ fn info<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
 /// Packs DICOM files, given as (name, bytes) pairs, into a byte-exact
 /// archive. Returns (archive bytes, report dict).
 #[pyfunction]
-#[pyo3(signature = (files, *, zstd_level=19, models=None))]
+#[pyo3(signature = (files, *, zstd_level=19, profile="balanced", models=None))]
 #[allow(clippy::needless_pass_by_value)] // PyO3 extracts owned arguments.
 fn pack_dicom<'py>(
     py: Python<'py>,
     files: Vec<(String, Vec<u8>)>,
     zstd_level: i32,
+    profile: &str,
     models: Option<&PyModels>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let options = tomoz_archive::PackOptions {
-        zstd_level,
-        ..tomoz_archive::PackOptions::new(EncodeOptions::with_models(self::models(models)))
-    };
+    let set = self::models(profile, models)?;
+    let options =
+        tomoz_archive::PackOptions { zstd_level, ..tomoz_archive::PackOptions::new(EncodeOptions::with_models(set)) };
     let (bytes, report) = py
         .detach(|| {
             let refs: Vec<(String, &[u8])> = files.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
@@ -282,10 +288,12 @@ fn unpack_dicom<'py>(
     Ok(out)
 }
 
-/// Identifiers and names of the built-in models.
+/// Identifiers and names of the built-in models for `profile` (`"fast"`,
+/// `"balanced"` or `"max"`).
 #[pyfunction]
-fn builtin_models(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    let m = ModelSet::builtin();
+#[pyo3(signature = (profile="balanced"))]
+fn builtin_models<'py>(py: Python<'py>, profile: &str) -> PyResult<Bound<'py, PyDict>> {
+    let m = ModelSet::for_profile(parse_profile(profile)?);
     let d = PyDict::new(py);
     d.set_item("2d", (m.two_d.name(), m.two_d.id().to_string()))?;
     d.set_item("3d", (m.three_d.name(), m.three_d.id().to_string()))?;

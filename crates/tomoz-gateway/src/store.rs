@@ -342,7 +342,12 @@ impl Store {
         let db = Connection::open(&db_path)?;
         db.execute_batch(SCHEMA)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
-        let registry = vec![models.two_d.clone(), models.three_d.clone()];
+        let mut registry = ModelSet::builtin_registry();
+        for m in [&models.two_d, &models.three_d] {
+            if !registry.iter().any(|r| r.id() == m.id()) {
+                registry.push(m.clone());
+            }
+        }
         let store = Self {
             dir,
             db: Mutex::new(db),

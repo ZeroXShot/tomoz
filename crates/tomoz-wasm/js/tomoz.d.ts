@@ -33,6 +33,9 @@ export interface Volume {
   data: Int16Array | Uint16Array;
 }
 
+/** Built-in predictor profile trading speed against compression ratio. */
+export type Profile = "fast" | "balanced" | "max";
+
 export interface EncodeOptions {
   /** Slices per tile (default 32). */
   slab?: number;
@@ -40,6 +43,8 @@ export interface EncodeOptions {
   stripe?: number;
   /** Code sparse value sets through a histogram (default true). */
   packing?: boolean;
+  /** Built-in predictor profile (default `"balanced"`). */
+  profile?: Profile;
 }
 
 export interface DecodeOptions {
