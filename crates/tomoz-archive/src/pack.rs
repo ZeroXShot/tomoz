@@ -204,13 +204,19 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
     for (key, mut members) in groups {
         members.sort_by(|a, b| a.order.cmp(&b.order).then(a.index.cmp(&b.index)));
         let depth: usize = members.iter().map(|m| m.layout.frames as usize).sum();
-        let mut values = Vec::with_capacity(depth * key.rows as usize * key.columns as usize);
+        let total_samples = depth * key.rows as usize * key.columns as usize;
+        let mut values_u16 = if key.signed { Vec::new() } else { Vec::with_capacity(total_samples) };
+        let mut values_i16 = if key.signed { Vec::with_capacity(total_samples) } else { Vec::new() };
         let stack = u32::try_from(stacks.len()).map_err(|_| Error::TooLarge("stacks"))?;
         let mut slice = 0u32;
         for m in &members {
             let bytes = files[m.index].1;
             let samples = m.layout.extract(&bytes[m.pixel.clone()]).expect("classified pixel data length checked");
-            values.extend_from_slice(&samples.values);
+            if key.signed {
+                values_i16.extend(samples.values.iter().map(|&v| v as i16));
+            } else {
+                values_u16.extend(samples.values.iter().map(|&v| v as u16));
+            }
             let meta_offset = metadata.len() as u64;
             metadata.extend_from_slice(&bytes[m.prefix.clone()]);
             metadata.extend_from_slice(&bytes[m.suffix.clone()]);
@@ -234,7 +240,11 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
             slice += m.layout.frames;
             report.coded += 1;
         }
-        let volume = Volume::new(depth, key.rows as usize, key.columns as usize, key.bits_stored, key.signed, values)?;
+        let volume = if key.signed {
+            Volume::from_i16_vec(depth, key.rows as usize, key.columns as usize, key.bits_stored, values_i16)?
+        } else {
+            Volume::from_u16_vec(depth, key.rows as usize, key.columns as usize, key.bits_stored, values_u16)?
+        };
         // Slices are predicted from the previous ones only when the stack is
         // known to be spatially coherent: one multi-frame instance, or
         // instances that all have a position along the normal. Projection

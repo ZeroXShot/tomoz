@@ -8,6 +8,7 @@ use crate::Error;
 use crate::context::{Plane, RowBatch, RowContext, head, near, pixel_context, row_context};
 use crate::model::{Model, ModelKind, ModelSet, OUTPUTS};
 use crate::residual::{self, CoderState, Prediction};
+use crate::volume::Sample;
 
 /// Position and size of a tile in the volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,9 +47,9 @@ trait Pass {
     fn sample(&mut self, state: &mut CoderState, p: Prediction, z: usize, y: usize, x: usize) -> Result<i32, Error>;
 }
 
-struct EncodePass<'a> {
+struct EncodePass<'a, S: Sample> {
     enc: Encoder,
-    samples: &'a [i32],
+    samples: &'a [S],
     vol_height: usize,
     vol_width: usize,
     geom: TileGeom,
@@ -56,10 +57,11 @@ struct EncodePass<'a> {
     rank: Option<&'a [i32]>,
 }
 
-impl EncodePass<'_> {
+impl<S: Sample> EncodePass<'_, S> {
     #[inline(always)]
     fn value(&self, z: usize, y: usize, x: usize) -> i32 {
-        let raw = self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x];
+        let raw =
+            self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x].to_i32();
         let shifted = raw - self.offset;
         match self.rank {
             None => shifted,
@@ -68,7 +70,7 @@ impl EncodePass<'_> {
     }
 }
 
-impl Pass for EncodePass<'_> {
+impl<S: Sample> Pass for EncodePass<'_, S> {
     fn t0(&mut self, bits: u32) -> Result<i32, Error> {
         let t0 = self.value(0, 0, 0);
         self.enc.encode_bypass(t0 as u32, bits);
@@ -116,8 +118,8 @@ impl Pass for DecodePass<'_> {
 }
 
 /// Records predictions instead of coding (golden tests and diagnostics).
-struct TracePass<'a> {
-    samples: &'a [i32],
+struct TracePass<'a, S: Sample> {
+    samples: &'a [S],
     vol_height: usize,
     vol_width: usize,
     geom: TileGeom,
@@ -126,10 +128,11 @@ struct TracePass<'a> {
     trace: Vec<Option<(i64, i64)>>,
 }
 
-impl TracePass<'_> {
+impl<S: Sample> TracePass<'_, S> {
     #[inline(always)]
     fn value(&self, z: usize, y: usize, x: usize) -> i32 {
-        let raw = self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x];
+        let raw =
+            self.samples[((self.geom.z0 + z) * self.vol_height + (self.geom.y0 + y)) * self.vol_width + x].to_i32();
         let shifted = raw - self.offset;
         match self.rank {
             None => shifted,
@@ -138,7 +141,7 @@ impl TracePass<'_> {
     }
 }
 
-impl Pass for TracePass<'_> {
+impl<S: Sample> Pass for TracePass<'_, S> {
     fn t0(&mut self, _bits: u32) -> Result<i32, Error> {
         Ok(self.value(0, 0, 0))
     }
@@ -160,8 +163,8 @@ impl Pass for TracePass<'_> {
 /// Predictions of every sample of a tile in raster order: `None` where the
 /// flat-region flag alone codes the sample, else `(mu16, log_scale8)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trace(
-    samples: &[i32],
+pub(crate) fn trace<S: Sample>(
+    samples: &[S],
     vol_height: usize,
     vol_width: usize,
     geom: TileGeom,
@@ -299,12 +302,22 @@ fn run<P: Pass>(
                 }
                 RowBatch::Range(lo, hi) => {
                     code_flat_only_range!(0..lo);
-                    for x in lo..hi {
-                        let flat_val = work.ctx.flat[x];
+                    let row_dst = &mut cur.row_slice_mut(y)[lo..hi];
+                    let pred_chunks = work.out.as_chunks::<OUTPUTS>().0;
+                    for ((((((slot, dst_cell), pred_out), &flat_val), &r), &a4), &inv) in row_dst
+                        .iter_mut()
+                        .enumerate()
+                        .zip(pred_chunks)
+                        .zip(&work.ctx.flat[lo..hi])
+                        .zip(&work.ctx.r[lo..hi])
+                        .zip(&work.ctx.a4[lo..hi])
+                        .zip(&work.ctx.inv[lo..hi])
+                    {
+                        let x = lo + slot;
                         if flat_val >= 0 && flat_val == west && (three_d || ww == west) {
                             let ctx = residual::flat_context(three_d, previous_was_flat);
                             if pass.flat(state, ctx, z, y, x, west) {
-                                cur.row_slice_mut(y)[x] = west as u16;
+                                *dst_cell = west as u16;
                                 sink(west);
                                 www = ww;
                                 ww = west;
@@ -313,13 +326,10 @@ fn run<P: Pass>(
                             }
                         }
                         previous_was_flat = false;
-                        let slot = x - lo;
-                        let pred_out = &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS];
-                        let r = work.ctx.r[x];
-                        let nr = near([west, ww, www], r, work.ctx.inv[x]);
-                        let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
+                        let nr = near([west, ww, www], r, inv);
+                        let (mu16, log_scale8) = head(pred_out, r, a4, nr, out_shift, max_value);
                         let v = pass.sample(state, Prediction { mu16, log_scale8 }, z, y, x)?;
-                        cur.row_slice_mut(y)[x] = v as u16;
+                        *dst_cell = v as u16;
                         sink(v);
                         www = ww;
                         ww = west;
@@ -335,7 +345,7 @@ fn run<P: Pass>(
                             let slot = nf_idx;
                             nf_idx += 1;
                             previous_was_flat = false;
-                            let pred_out = &work.out[slot * OUTPUTS..(slot + 1) * OUTPUTS];
+                            let pred_out = &work.out.as_chunks::<OUTPUTS>().0[slot];
                             let r = work.ctx.r[x];
                             let nr = near([west, ww, www], r, work.ctx.inv[x]);
                             let (mu16, log_scale8) = head(pred_out, r, work.ctx.a4[x], nr, out_shift, max_value);
@@ -383,11 +393,11 @@ fn run<P: Pass>(
     Ok(())
 }
 
-/// Encodes a tile directly from the volume's unmapped samples (mapping each
-/// sample on the fly to avoid allocating a full-volume mapped copy or tile copy).
+/// Encodes a tile directly from the volume's unmapped 16-bit samples (mapping
+/// each sample on the fly to avoid allocating a full-volume mapped copy or tile copy).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode(
-    samples: &[i32],
+pub(crate) fn encode<S: Sample>(
+    samples: &[S],
     vol_height: usize,
     vol_width: usize,
     geom: TileGeom,

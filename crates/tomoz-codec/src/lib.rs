@@ -44,7 +44,7 @@ pub use volume::{MAX_BITS, Volume, value_range};
 
 use container::{TileEntry, VERSION};
 use tile::TileGeom;
-use volume::Mapping;
+use volume::{Mapping, Sample, Storage};
 
 /// Errors of the codec.
 #[derive(Debug, thiserror::Error)]
@@ -109,9 +109,9 @@ pub struct DecodeOptions<'a> {
     /// Where models named by the container are looked up.
     pub registry: &'a dyn ModelRegistry,
     /// Largest volume, in samples, the decoder accepts (default 2³⁰). The
-    /// samples are held as `i32`, so callers decoding untrusted containers
-    /// should set a limit that fits their memory: a few bytes of container
-    /// can describe a large constant volume.
+    /// samples are held as 16-bit integers, so callers decoding untrusted
+    /// containers should set a limit that fits their memory: a few bytes of
+    /// container can describe a large constant volume.
     pub max_samples: u64,
     /// Check the SHA-256 of the decoded samples (the per-tile checksums are
     /// always checked).
@@ -173,7 +173,7 @@ impl SampleCrc {
 
 /// CRC-32C of the original 16-bit little-endian samples belonging to `geom`,
 /// read directly from the volume slice without copying or unmapping.
-fn crc_of_tile_samples(samples: &[i32], vol_height: usize, vol_width: usize, geom: TileGeom) -> u32 {
+fn crc_of_tile_samples<S: Sample>(samples: &[S], vol_height: usize, vol_width: usize, geom: TileGeom) -> u32 {
     let mut crc = 0u32;
     let mut buf = [0u8; 8192];
     for z in geom.z0..geom.z0 + geom.depth {
@@ -181,7 +181,7 @@ fn crc_of_tile_samples(samples: &[i32], vol_height: usize, vol_width: usize, geo
             let start = (z * vol_height + y) * vol_width;
             for chunk in samples[start..start + geom.width].chunks(4096) {
                 for (dst, &v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                    *dst = (v as u16).to_le_bytes();
+                    *dst = v.to_le_bytes();
                 }
                 crc = crc32c::crc32c_append(crc, &buf[..chunk.len() * 2]);
             }
@@ -213,8 +213,8 @@ fn map_tiles<T, F: Fn(usize) -> T>(n: usize, _threads: Option<usize>, f: F) -> V
 /// Runs `f` on every mutable chunk of `slice` of size `chunk_len`, in parallel
 /// unless `threads == Some(1)`.
 #[cfg(feature = "parallel")]
-fn try_for_each_chunk<F: Fn(usize, &mut [i32]) -> Result<(), Error> + Sync + Send>(
-    slice: &mut [i32],
+fn try_for_each_chunk<S: Send, F: Fn(usize, &mut [S]) -> Result<(), Error> + Sync + Send>(
+    slice: &mut [S],
     chunk_len: usize,
     threads: Option<usize>,
     f: F,
@@ -231,8 +231,8 @@ fn try_for_each_chunk<F: Fn(usize, &mut [i32]) -> Result<(), Error> + Sync + Sen
 }
 
 #[cfg(not(feature = "parallel"))]
-fn try_for_each_chunk<F: Fn(usize, &mut [i32]) -> Result<(), Error>>(
-    slice: &mut [i32],
+fn try_for_each_chunk<S, F: Fn(usize, &mut [S]) -> Result<(), Error>>(
+    slice: &mut [S],
     chunk_len: usize,
     _threads: Option<usize>,
     f: F,
@@ -267,17 +267,23 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
     if u32::try_from(d).is_err() || u32::try_from(h).is_err() || u32::try_from(w).is_err() {
         return Err(Error::InvalidVolume("dimension exceeds 2^32 - 1".into()));
     }
-    let mapping = Mapping::analyze(volume.samples(), options.packing);
+    let mapping = Mapping::analyze_storage(volume.storage(), options.packing);
     let rank = mapping.rank_table();
     let max_value = i64::from(mapping.max_mapped);
     let layout = tiles(d, h, usize::from(options.slab), usize::from(options.stripe));
     let encode_one = |i: usize| -> Result<(Vec<u8>, u32), Error> {
         let (z0, y0, depth, height) = layout[i];
         let geom = TileGeom { z0, y0, depth, height, width: w };
-        let stream =
-            tile::encode(volume.samples(), h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_value)?;
-        let samples_crc = crc_of_tile_samples(volume.samples(), h, w, geom);
-        Ok((stream, samples_crc))
+        match volume.storage() {
+            Storage::Unsigned(s) => {
+                let stream = tile::encode(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_value)?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+            Storage::Signed(s) => {
+                let stream = tile::encode(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_value)?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+        }
     };
     #[cfg(feature = "parallel")]
     let (streams, sha256) = {
@@ -351,21 +357,20 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
 #[must_use]
 pub fn trace_predictions(volume: &Volume, options: &EncodeOptions) -> Vec<Option<(i64, i64)>> {
     let (d, h, w) = (volume.depth(), volume.height(), volume.width());
-    let mapping = Mapping::analyze(volume.samples(), options.packing);
+    let mapping = Mapping::analyze_storage(volume.storage(), options.packing);
     let rank = mapping.rank_table();
-    let mut out = Vec::with_capacity(volume.samples().len());
+    let mut out = Vec::with_capacity(volume.len());
     for (z0, y0, depth, height) in tiles(d, h, usize::from(options.slab), usize::from(options.stripe)) {
         let geom = TileGeom { z0, y0, depth, height, width: w };
-        out.extend(tile::trace(
-            volume.samples(),
-            h,
-            w,
-            geom,
-            mapping.offset,
-            rank.as_deref(),
-            &options.models,
-            i64::from(mapping.max_mapped),
-        ));
+        let max_v = i64::from(mapping.max_mapped);
+        match volume.storage() {
+            Storage::Unsigned(s) => {
+                out.extend(tile::trace(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_v));
+            }
+            Storage::Signed(s) => {
+                out.extend(tile::trace(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_v));
+            }
+        }
     }
     out
 }
@@ -412,9 +417,9 @@ fn prepare<'a>(bytes: &'a [u8], options: &DecodeOptions<'_>) -> Result<Prepared<
 }
 
 impl Prepared<'_> {
-    /// Decodes a single tile directly into a contiguous destination slice
+    /// Decodes a single tile directly into a contiguous 16-bit destination slice
     /// (unmapping samples, checking bounds and computing CRC-32C on the fly).
-    fn decode_tile_contiguous(&self, tile_idx: usize, dst: &mut [i32]) -> Result<(), Error> {
+    fn decode_tile_contiguous<S: Sample>(&self, tile_idx: usize, dst: &mut [S]) -> Result<(), Error> {
         let entry = self.header.tiles[tile_idx];
         let stream = &self.data[entry.offset as usize..(entry.offset + u64::from(entry.length)) as usize];
         if crc32c::crc32c(stream) != entry.stream_crc {
@@ -430,7 +435,7 @@ impl Prepared<'_> {
         tile::decode_with(stream, geom, &self.models, max_value, |mapped| {
             let orig = self.mapping.unmap_value(mapped);
             in_range &= orig >= lo && orig <= hi;
-            dst[idx] = orig;
+            dst[idx] = S::from_i32(orig);
             idx += 1;
             crc.push(orig);
         })?;
@@ -445,7 +450,7 @@ impl Prepared<'_> {
 
     /// Decodes a single tile directly into its stripe rows inside a slab buffer
     /// of shape `depth × vol_height × width`.
-    fn decode_tile_strided(&self, tile_idx: usize, slab_dst: &mut [i32]) -> Result<(), Error> {
+    fn decode_tile_strided<S: Sample>(&self, tile_idx: usize, slab_dst: &mut [S]) -> Result<(), Error> {
         let entry = self.header.tiles[tile_idx];
         let stream = &self.data[entry.offset as usize..(entry.offset + u64::from(entry.length)) as usize];
         if crc32c::crc32c(stream) != entry.stream_crc {
@@ -464,7 +469,7 @@ impl Prepared<'_> {
         tile::decode_with(stream, geom, &self.models, max_value, |mapped| {
             let orig = self.mapping.unmap_value(mapped);
             in_range &= orig >= lo && orig <= hi;
-            slab_dst[(z * h + y0 + y) * w + x] = orig;
+            slab_dst[(z * h + y0 + y) * w + x] = S::from_i32(orig);
             crc.push(orig);
             x += 1;
             if x == w {
@@ -485,10 +490,13 @@ impl Prepared<'_> {
         Ok(())
     }
 
-    /// Decodes the tiles of slabs `slabs` directly into the unmapped samples
-    /// of slices `slabs.start * slab ..` with zero intermediate full-volume
-    /// allocations or extra unmap/validation passes.
-    fn decode_slabs(&self, slabs: std::ops::Range<usize>, threads: Option<usize>) -> Result<(usize, Vec<i32>), Error> {
+    /// Decodes the tiles of slabs `slabs` directly into a 16-bit `Vec<S>` with
+    /// zero intermediate full-volume allocations or extra unmap/validation passes.
+    fn decode_slabs_typed<S: Sample>(
+        &self,
+        slabs: std::ops::Range<usize>,
+        threads: Option<usize>,
+    ) -> Result<(usize, Vec<S>), Error> {
         let (h, w) = (self.header.height as usize, self.header.width as usize);
         let stripes = self.header.stripes();
         let slab = usize::from(self.header.slab);
@@ -500,19 +508,16 @@ impl Prepared<'_> {
         let n = total_slices.checked_mul(h).and_then(|v| v.checked_mul(w)).ok_or(Error::TooLarge(usize::MAX))?;
         let mut samples = Vec::new();
         samples.try_reserve_exact(n).map_err(|_| Error::TooLarge(n))?;
-        samples.resize(n, 0);
+        samples.resize(n, S::default());
         if stripes == 1 {
-            // One tile per slab: each tile owns a contiguous disjoint chunk of `samples`.
             try_for_each_chunk(&mut samples, slab * h * w, threads, |k, dst| {
                 self.decode_tile_contiguous(first + k, dst)
             })?;
         } else if total_slices == 1 {
-            // Single 2-D slice split into horizontal stripes: contiguous per tile.
             try_for_each_chunk(&mut samples, stripe * w, threads, |k, dst| {
                 self.decode_tile_contiguous(first + k, dst)
             })?;
         } else if slabs.len() > 1 {
-            // Multiple slabs with multiple stripes: parallelise across disjoint slabs in place.
             try_for_each_chunk(&mut samples, slab * h * w, threads, |s, slab_dst| {
                 for st in 0..stripes {
                     self.decode_tile_strided(first + s * stripes + st, slab_dst)?;
@@ -520,14 +525,13 @@ impl Prepared<'_> {
                 Ok(())
             })?;
         } else {
-            // Single multi-slice slab with multiple stripes: decode stripes in parallel.
-            let decoded = map_tiles(stripes, threads, |st| -> Result<Vec<i32>, Error> {
+            let decoded = map_tiles(stripes, threads, |st| -> Result<Vec<S>, Error> {
                 let tile_idx = first + st;
                 let (_, _, depth, height) = self.layout[tile_idx];
                 let mut buf = Vec::new();
                 let len = depth * height * w;
                 buf.try_reserve_exact(len).map_err(|_| Error::TooLarge(len))?;
-                buf.resize(len, 0);
+                buf.resize(len, S::default());
                 self.decode_tile_contiguous(tile_idx, &mut buf)?;
                 Ok(buf)
             });
@@ -544,9 +548,19 @@ impl Prepared<'_> {
         Ok((z_first, samples))
     }
 
-    fn volume(&self, depth: usize, samples: Vec<i32>) -> Volume {
+    fn decode_slabs(&self, slabs: std::ops::Range<usize>, threads: Option<usize>) -> Result<(usize, Storage), Error> {
+        if self.header.signed {
+            let (z, s) = self.decode_slabs_typed::<i16>(slabs, threads)?;
+            Ok((z, Storage::Signed(s)))
+        } else {
+            let (z, s) = self.decode_slabs_typed::<u16>(slabs, threads)?;
+            Ok((z, Storage::Unsigned(s)))
+        }
+    }
+
+    fn volume(&self, depth: usize, storage: Storage) -> Volume {
         let h = &self.header;
-        Volume::new_verified(depth, h.height as usize, h.width as usize, h.bits, h.signed, samples)
+        Volume::new_verified(depth, h.height as usize, h.width as usize, h.bits, storage)
     }
 }
 
@@ -558,8 +572,8 @@ impl Prepared<'_> {
 /// if a checksum fails, and the errors of [`Header::parse`].
 pub fn decode(bytes: &[u8], options: &DecodeOptions<'_>) -> Result<Volume, Error> {
     let p = prepare(bytes, options)?;
-    let (_, samples) = p.decode_slabs(0..p.header.slabs(), options.threads)?;
-    let volume = p.volume(p.header.depth as usize, samples);
+    let (_, storage) = p.decode_slabs(0..p.header.slabs(), options.threads)?;
+    let volume = p.volume(p.header.depth as usize, storage);
     if options.verify_sha256 && volume.sha256() != p.header.sha256 {
         return Err(Error::Checksum("volume SHA-256".into()));
     }
@@ -584,16 +598,27 @@ pub fn decode_slices(
         return Err(Error::InvalidVolume(format!("slices {slices:?} outside 0..{}", p.header.depth)));
     }
     let slab = usize::from(p.header.slab);
-    let (z_first, mut samples) = p.decode_slabs(slices.start / slab..slices.end.div_ceil(slab), options.threads)?;
+    let (z_first, mut storage) = p.decode_slabs(slices.start / slab..slices.end.div_ceil(slab), options.threads)?;
     let plane = p.header.height as usize * p.header.width as usize;
     let lo = (slices.start - z_first) * plane;
     let hi = (slices.end - z_first) * plane;
-    if lo > 0 {
-        samples.copy_within(lo..hi, 0);
+    match &mut storage {
+        Storage::Unsigned(s) => {
+            if lo > 0 {
+                s.copy_within(lo..hi, 0);
+            }
+            s.truncate(hi - lo);
+            s.shrink_to_fit();
+        }
+        Storage::Signed(s) => {
+            if lo > 0 {
+                s.copy_within(lo..hi, 0);
+            }
+            s.truncate(hi - lo);
+            s.shrink_to_fit();
+        }
     }
-    samples.truncate(hi - lo);
-    samples.shrink_to_fit();
-    Ok(p.volume(slices.len(), samples))
+    Ok(p.volume(slices.len(), storage))
 }
 
 impl ModelSet {

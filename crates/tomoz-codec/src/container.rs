@@ -43,8 +43,8 @@ const FLAG_PACKED: u16 = 1;
 const FLAG_METADATA: u16 = 2;
 const KNOWN_FLAGS: u16 = FLAG_PACKED | FLAG_METADATA;
 /// Upper bound on the samples of a volume the decoder accepts by default
-/// (1 Gi samples, 4 GiB as `i32`), bounding the memory a crafted header can
-/// make it allocate.
+/// (1 Gi samples, 2 GiB as 16-bit samples), bounding the memory a crafted
+/// header can make it allocate.
 pub(crate) const DEFAULT_MAX_SAMPLES: u64 = 1 << 30;
 
 /// Entry of the tile table.

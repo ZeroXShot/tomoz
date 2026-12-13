@@ -72,12 +72,11 @@ proptest! {
 fn slice_ranges_decode_alone() {
     let v = structured(11, 13, 9, 12, true, 21);
     let bytes = roundtrip(&v, 3, 5);
-    let plane = 13 * 9;
     let options = DecodeOptions::with_registry(models());
     for (a, b) in [(0, 1), (0, 11), (2, 3), (3, 6), (5, 11), (10, 11)] {
         let part = decode_slices(&bytes, &options, a..b).unwrap();
         assert_eq!(part.depth(), b - a);
-        assert_eq!(part.samples(), &v.samples()[a * plane..b * plane], "slices {a}..{b}");
+        assert_eq!(part, v.slice_range(a..b).unwrap(), "slices {a}..{b}");
     }
     assert!(decode_slices(&bytes, &options, 3..3).is_err());
     assert!(decode_slices(&bytes, &options, 5..12).is_err());

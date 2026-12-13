@@ -22,8 +22,9 @@ thread_local! {
     static MODELS: ModelSet = ModelSet::builtin();
 }
 
-/// Largest volume decoded in WebAssembly: 128 million samples (512 MiB as
-/// `i32`), keeping allocations well inside a 32-bit WebAssembly address space.
+/// Largest volume decoded in WebAssembly: 128 million samples (256 MiB as
+/// 16-bit samples), keeping allocations well inside a 32-bit WebAssembly
+/// address space.
 const MAX_WASM_SAMPLES: u64 = 1 << 27;
 
 /// Hands a byte buffer to the host; it must be released with [`tomoz_free`].
@@ -95,12 +96,18 @@ unsafe fn input<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 /// Serialises a decoded volume: depth, height, width, bits, signed (u32 LE
 /// each), then the samples as 16-bit little-endian integers.
 pub fn volume_bytes(v: &Volume) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20 + 2 * v.samples().len());
+    let mut out = Vec::with_capacity(20 + v.raw_bytes());
     for x in [v.depth() as u32, v.height() as u32, v.width() as u32, u32::from(v.bits()), u32::from(v.signed())] {
         out.extend_from_slice(&x.to_le_bytes());
     }
-    for &s in v.samples() {
-        out.extend_from_slice(&(s as u16).to_le_bytes());
+    if let Some(s) = v.as_i16() {
+        for &x in s {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    } else if let Some(s) = v.as_u16() {
+        for &x in s {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
     }
     out
 }
@@ -181,20 +188,20 @@ pub unsafe extern "C" fn tomoz_encode(
     if data.len() % 2 != 0 {
         return fail("odd number of bytes for 16-bit samples");
     }
-    let samples: Vec<i32> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| {
-            let v = u16::from_le_bytes(c);
-            if signed != 0 { i32::from(v as i16) } else { i32::from(v) }
-        })
-        .collect();
-    let volume =
-        match Volume::new(depth as usize, height as usize, width as usize, bits.min(255) as u8, signed != 0, samples) {
+    let bits = bits.min(255) as u8;
+    let volume = if signed != 0 {
+        let samples: Vec<i16> = data.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)).collect();
+        match Volume::from_i16_vec(depth as usize, height as usize, width as usize, bits, samples) {
             Ok(v) => v,
             Err(e) => return fail(e),
-        };
+        }
+    } else {
+        let samples: Vec<u16> = data.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        match Volume::from_u16_vec(depth as usize, height as usize, width as usize, bits, samples) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        }
+    };
     let (Ok(slab), Ok(stripe)) = (u16::try_from(slab), u16::try_from(stripe)) else {
         return fail("slab and stripe must be below 65536");
     };

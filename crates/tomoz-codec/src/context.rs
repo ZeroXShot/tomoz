@@ -194,13 +194,25 @@ pub(crate) enum RowBatch {
 /// The product is formed from the 16-bit halves of `inv` so that every
 /// intermediate fits in 32 bits (`|d| < 2^16`), which lets the loop run on
 /// 32-bit SIMD lanes; the companding is the minimum of its three affine
-/// segments, which equals [`pwl`] because the curve is concave.
+/// segments (`32 + ((m - 32) >> 2) == (m >> 2) + 24`,
+/// `64 + ((m - 160) >> 5) == (m >> 5) + 59`), which equals [`pwl`] because the
+/// curve is concave.
 #[inline]
 fn quantize_one(v: i32, r: i32, hi: u32, lo: u32) -> i8 {
     let d = v - r;
     let a = d.unsigned_abs();
-    let m = (a * hi + ((a * lo) >> 16)) as i32;
-    let m = m.min(32 + ((m - 32) >> 2)).min(64 + ((m - 160) >> 5)).min(127);
+    let m = a * hi + ((a * lo) >> 16);
+    let m = m.min((m >> 2) + 24).min((m >> 5) + 59).min(127) as i32;
+    (if d < 0 { -m } else { m }) as i8
+}
+
+/// Fast path of [`quantize_one`] when `inv < 2^16` (`hi == 0`, i.e. `a4 > 64`).
+#[inline]
+fn quantize_one_lo(v: i32, r: i32, lo: u32) -> i8 {
+    let d = v - r;
+    let a = d.unsigned_abs();
+    let m = (a * lo) >> 16;
+    let m = m.min((m >> 2) + 24).min((m >> 5) + 59).min(127) as i32;
     (if d < 0 { -m } else { m }) as i8
 }
 
@@ -210,6 +222,15 @@ fn quantize_strip16(values: &[u16], r: &[i32; 16], inv_hi: &[u32; 16], inv_lo: &
     let vals: &[u16; 16] = values[..16].try_into().expect("16 values");
     for i in 0..16 {
         dst[i] = quantize_one(i32::from(vals[i]), r[i], inv_hi[i], inv_lo[i]);
+    }
+}
+
+/// Quantises 16 contiguous samples when all 16 have `inv_hi == 0`.
+#[inline]
+fn quantize_strip16_lo(values: &[u16], r: &[i32; 16], inv_lo: &[u32; 16], dst: &mut [i8; 16]) {
+    let vals: &[u16; 16] = values[..16].try_into().expect("16 values");
+    for i in 0..16 {
+        dst[i] = quantize_one_lo(i32::from(vals[i]), r[i], inv_lo[i]);
     }
 }
 
@@ -225,7 +246,23 @@ fn pack_range(
     stride: usize,
     out: &mut RowContext,
 ) {
-    let c = |dy: isize, dx: isize| cur.row_slice(y + dy, dx);
+    // Precompute the neighbour row slices once per row (eliminates 29 stride
+    // multiplications per 16-pixel strip).
+    let far_2d: [&[u16]; 11] = core::array::from_fn(|i| {
+        let (dy, dx) = FAR_2D[i];
+        cur.row_slice(y + dy, dx)
+    });
+    let far_3d = prev.map(|(p1, p2)| {
+        let p1_rows: [&[u16]; 13] = core::array::from_fn(|i| {
+            let (dy, dx) = FAR_P1[i];
+            p1.row_slice(y + dy, dx)
+        });
+        let p2_rows: [&[u16]; 5] = core::array::from_fn(|i| {
+            let (dy, dx) = FAR_P2[i];
+            p2.row_slice(y + dy, dx)
+        });
+        (p1_rows, p2_rows)
+    });
     let mut x = lo;
     let mut dst_row = 0usize;
     let mut cols0 = [[0i8; 16]; 16];
@@ -236,27 +273,49 @@ fn pack_range(
         let mut r = [0i32; 16];
         let mut inv_hi = [0u32; 16];
         let mut inv_lo = [0u32; 16];
+        let mut hi_or = 0u32;
         for i in 0..16 {
             let xi = x + i;
             r[i] = out.r[xi];
             let inv = inv_of(out.a4[xi]);
             out.inv[xi] = inv;
-            inv_hi[i] = (inv as u32) >> 16;
+            let h = (inv as u32) >> 16;
+            inv_hi[i] = h;
             inv_lo[i] = (inv as u32) & 0xFFFF;
+            hi_or |= h;
         }
-        for (k, &(dy, dx)) in FAR_2D.iter().enumerate() {
-            quantize_strip16(&c(dy, dx)[x..], &r, &inv_hi, &inv_lo, &mut cols0[k]);
+        if hi_or == 0 {
+            for (k, row) in far_2d.iter().enumerate() {
+                quantize_strip16_lo(&row[x..], &r, &inv_lo, &mut cols0[k]);
+            }
+            if let Some((far_p1, far_p2)) = far_3d {
+                for (j, row) in far_p1[..5].iter().enumerate() {
+                    quantize_strip16_lo(&row[x..], &r, &inv_lo, &mut cols0[11 + j]);
+                }
+                for (j, row) in far_p1[5..].iter().enumerate() {
+                    quantize_strip16_lo(&row[x..], &r, &inv_lo, &mut cols1[j]);
+                }
+                for (j, row) in far_p2.iter().enumerate() {
+                    quantize_strip16_lo(&row[x..], &r, &inv_lo, &mut cols1[8 + j]);
+                }
+            }
+        } else {
+            for (k, row) in far_2d.iter().enumerate() {
+                quantize_strip16(&row[x..], &r, &inv_hi, &inv_lo, &mut cols0[k]);
+            }
+            if let Some((far_p1, far_p2)) = far_3d {
+                for (j, row) in far_p1[..5].iter().enumerate() {
+                    quantize_strip16(&row[x..], &r, &inv_hi, &inv_lo, &mut cols0[11 + j]);
+                }
+                for (j, row) in far_p1[5..].iter().enumerate() {
+                    quantize_strip16(&row[x..], &r, &inv_hi, &inv_lo, &mut cols1[j]);
+                }
+                for (j, row) in far_p2.iter().enumerate() {
+                    quantize_strip16(&row[x..], &r, &inv_hi, &inv_lo, &mut cols1[8 + j]);
+                }
+            }
         }
-        if let Some((p1, p2)) = prev {
-            for (j, &(dy, dx)) in FAR_P1[..5].iter().enumerate() {
-                quantize_strip16(&p1.row_slice(y + dy, dx)[x..], &r, &inv_hi, &inv_lo, &mut cols0[11 + j]);
-            }
-            for (j, &(dy, dx)) in FAR_P1[5..].iter().enumerate() {
-                quantize_strip16(&p1.row_slice(y + dy, dx)[x..], &r, &inv_hi, &inv_lo, &mut cols1[j]);
-            }
-            for (j, &(dy, dx)) in FAR_P2.iter().enumerate() {
-                quantize_strip16(&p2.row_slice(y + dy, dx)[x..], &r, &inv_hi, &inv_lo, &mut cols1[8 + j]);
-            }
+        if far_3d.is_some() {
             for (dst_b, &a4) in cols1[13].iter_mut().zip(&out.a4[x..x + 16]) {
                 *dst_b = (ilog2_8_u32(a4 as u32) - 16).clamp(-127, 127) as i8;
             }
@@ -274,7 +333,7 @@ fn pack_range(
         dst_row += 16;
     }
 
-    // Tail (< 16 samples): pack sample-by-sample with sequential writes.
+    // Tail (< 16 samples): pack sample-by-sample using the precomputed row slices.
     while x < hi {
         let r = out.r[x];
         let a4 = out.a4[x];
@@ -284,17 +343,17 @@ fn pack_range(
         let lo_w = (inv as u32) & 0xFFFF;
         let row = &mut out.inputs[dst_row * stride..(dst_row + 1) * stride];
         let mut k = 0;
-        for &(dy, dx) in &FAR_2D {
-            row[k] = quantize_one(cur.at(y + dy, x as isize + dx), r, hi_w, lo_w);
+        for src in &far_2d {
+            row[k] = quantize_one(i32::from(src[x]), r, hi_w, lo_w);
             k += 1;
         }
-        if let Some((p1, p2)) = prev {
-            for &(dy, dx) in &FAR_P1 {
-                row[k] = quantize_one(p1.at(y + dy, x as isize + dx), r, hi_w, lo_w);
+        if let Some((far_p1, far_p2)) = far_3d {
+            for src in &far_p1 {
+                row[k] = quantize_one(i32::from(src[x]), r, hi_w, lo_w);
                 k += 1;
             }
-            for &(dy, dx) in &FAR_P2 {
-                row[k] = quantize_one(p2.at(y + dy, x as isize + dx), r, hi_w, lo_w);
+            for src in &far_p2 {
+                row[k] = quantize_one(i32::from(src[x]), r, hi_w, lo_w);
                 k += 1;
             }
         }
@@ -441,14 +500,21 @@ pub(crate) fn near(values: [i32; 3], r: i32, inv: i32) -> [i64; 3] {
 /// Predicted mean (1/16 units, clamped to `[0, 16 max]`) and log2 of the
 /// scale in 1/8 octaves.
 #[inline(always)]
-pub(crate) fn head(out: &[i32], r: i32, a4: i32, near: [i64; 3], out_shift: u8, max_value: i64) -> (i64, i64) {
+pub(crate) fn head(
+    out: &[i32; crate::model::OUTPUTS],
+    r: i32,
+    a4: i32,
+    near: [i64; 3],
+    out_shift: u8,
+    max_value: i64,
+) -> (i64, i64) {
     let (r, a4_i64) = (i64::from(r), i64::from(a4));
-    let o = |i: usize| i64::from(out[i]);
+    let [o0, o1, o2, o3, o4, o5] = out.map(i64::from);
     let s = u32::from(out_shift);
-    let m = ((o(0) << 8) + o(1) * near[0] + o(2) * near[1] + o(3) * near[2]).clamp(-(1 << 40), 1 << 40);
+    let m = ((o0 << 8) + o1 * near[0] + o2 * near[1] + o3 * near[2]).clamp(-(1 << 40), 1 << 40);
     let mu16 = (16 * r + ((a4_i64 * m + (1 << (s + 3))) >> (s + 4))).clamp(0, 16 * max_value);
     let lg_w8 = ilog2_8_u32(256 + near[0].unsigned_abs() as u32) - 64;
-    let ls8 = (8 * o(4) + o(5) * lg_w8 + (1 << (s - 1))) >> s;
+    let ls8 = (8 * o4 + o5 * lg_w8 + (1 << (s - 1))) >> s;
     (mu16, ilog2_8_u32(a4 as u32) - 16 + ls8)
 }
 
@@ -458,8 +524,8 @@ mod tests {
 
     #[test]
     fn segment_minimum_equals_pwl() {
-        for m in 0..(1 << 21) {
-            let q = m.min(32 + ((m - 32) >> 2)).min(64 + ((m - 160) >> 5)).min(127);
+        for m in 0u32..(1 << 21) {
+            let q = m.min((m >> 2) + 24).min((m >> 5) + 59).min(127);
             assert_eq!(i64::from(q), pwl(i64::from(m)), "m = {m}");
         }
     }

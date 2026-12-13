@@ -466,11 +466,22 @@ impl<'a> Archive<'a> {
                 }
                 let start = range.start.checked_mul(frame).ok_or(Error::Corrupt("instance slice bounds"))?;
                 let end = range.end.checked_mul(frame).ok_or(Error::Corrupt("instance slice bounds"))?;
-                let values = volume
-                    .samples()
-                    .get(start..end)
-                    .ok_or(Error::Corrupt("instance slices outside its stack"))?
-                    .to_vec();
+                let values: Vec<i32> = if let Some(s) = volume.as_i16() {
+                    s.get(start..end)
+                        .ok_or(Error::Corrupt("instance slices outside its stack"))?
+                        .iter()
+                        .map(|&v| i32::from(v))
+                        .collect()
+                } else {
+                    volume
+                        .as_u16()
+                        .expect("unsigned volume")
+                        .get(start..end)
+                        .ok_or(Error::Corrupt("instance slices outside its stack"))?
+                        .iter()
+                        .map(|&v| i32::from(v))
+                        .collect()
+                };
                 let meta_len = entry.meta_len().ok_or(Error::Corrupt("metadata length"))?;
                 let mut rest = section(metadata, (*meta_offset, meta_len))?;
                 let pre = split_prefix(&mut rest, *prefix)?;

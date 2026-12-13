@@ -207,7 +207,7 @@ fn run(cli: Cli) -> Result<()> {
             let t = Instant::now();
             let bytes = tomoz_codec::encode_with_metadata(&volume, &metadata, &options)?;
             let secs = t.elapsed().as_secs_f64();
-            let samples = volume.samples().len() as f64;
+            let samples = volume.len() as f64;
             let raw_bytes = volume.raw_bytes() as f64;
             drop(volume);
             let output = output.unwrap_or_else(|| PathBuf::from(format!("{}.tmz", input.display())));
@@ -267,7 +267,7 @@ fn run(cli: Cli) -> Result<()> {
             println!(
                 "{}: ok ({} samples, decoded at {:.1} MB/s)",
                 input.display(),
-                volume.samples().len(),
+                volume.len(),
                 volume.raw_bytes() as f64 / 1e6 / t.elapsed().as_secs_f64()
             );
         }
@@ -323,7 +323,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             let mb = volume.raw_bytes() as f64 / 1e6;
-            let bps = bytes.len() as f64 * 8.0 / volume.samples().len() as f64;
+            let bps = bytes.len() as f64 * 8.0 / volume.len() as f64;
             if json {
                 let out = serde_json::json!({
                     "input": input.display().to_string(),

@@ -41,7 +41,7 @@ impl Cached {
     fn bytes(&self) -> u64 {
         match self {
             Self::Archive(a) => (a.bytes.len() + a.metadata.len()) as u64,
-            Self::Slab(v) => (v.samples().len() * 4) as u64,
+            Self::Slab(v) => v.raw_bytes() as u64,
         }
     }
 }
@@ -200,14 +200,14 @@ mod tests {
     #[test]
     fn evicts_least_recently_used_within_budget() {
         let c = Cache::new(100);
-        c.insert(CacheKey::Slab(1, 0, 0), slab(10));
-        c.insert(CacheKey::Slab(1, 0, 1), slab(10));
+        c.insert(CacheKey::Slab(1, 0, 0), slab(20)); // 40 bytes (2 B/sample)
+        c.insert(CacheKey::Slab(1, 0, 1), slab(20)); // 40 bytes
         assert!(c.get(&CacheKey::Slab(1, 0, 0)).is_some());
-        c.insert(CacheKey::Slab(2, 0, 0), slab(10));
+        c.insert(CacheKey::Slab(2, 0, 0), slab(20)); // 40 bytes -> evicts (1, 0, 1)
         assert_eq!(c.used(), 80);
         assert!(c.get(&CacheKey::Slab(1, 0, 1)).is_none(), "least recently used goes first");
         assert!(c.get(&CacheKey::Slab(1, 0, 0)).is_some());
-        c.insert(CacheKey::Slab(3, 0, 0), slab(30));
+        c.insert(CacheKey::Slab(3, 0, 0), slab(60)); // 120 > 100 -> rejected
         assert!(c.used() <= 100);
         c.forget_archive(1);
         assert!(c.get(&CacheKey::Slab(1, 0, 0)).is_none());

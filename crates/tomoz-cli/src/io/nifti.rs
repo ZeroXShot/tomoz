@@ -42,7 +42,8 @@ pub fn read_file(path: &Path) -> Result<Nifti> {
     }
 }
 
-/// Streams a single uncompressed NIfTI-1 image from `r`.
+/// Streams a single uncompressed NIfTI-1 image from `r` directly into 16-bit
+/// [`Volume`] storage.
 pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
     let mut fixed = [0u8; 352];
     r.read_exact(&mut fixed).map_err(|_| anyhow::anyhow!("too short for a NIfTI-1 file"))?;
@@ -96,38 +97,61 @@ pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
         header.resize(offset, 0);
         r.read_exact(&mut header[352..]).context("voxel data missing")?;
     }
-    let mut samples = Vec::new();
-    samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
     let mut buf = [0u8; 65536];
     let mut remaining = n;
-    if bits == 8 {
-        while remaining > 0 {
-            let take = remaining.min(buf.len());
-            r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
-            if signed {
-                samples.extend(buf[..take].iter().map(|&v| i32::from(v as i8)));
-            } else {
-                samples.extend(buf[..take].iter().map(|&v| i32::from(v)));
+    let volume = if signed {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
+        if bits == 8 {
+            while remaining > 0 {
+                let take = remaining.min(buf.len());
+                r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
+                samples.extend(buf[..take].iter().map(|&v| i16::from(v as i8)));
+                remaining -= take;
             }
-            remaining -= take;
+        } else {
+            while remaining > 0 {
+                let take = remaining.min(buf.len() / 2);
+                let bytes = &mut buf[..take * 2];
+                r.read_exact(bytes).context("voxel data truncated")?;
+                if big_endian {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c)));
+                } else {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)));
+                }
+                remaining -= take;
+            }
         }
+        Volume::from_i16_vec(depth, h, w, bits, samples)?
     } else {
-        while remaining > 0 {
-            let take = remaining.min(buf.len() / 2);
-            let bytes = &mut buf[..take * 2];
-            r.read_exact(bytes).context("voxel data truncated")?;
-            for &c in bytes.as_chunks::<2>().0 {
-                let v = if big_endian { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) };
-                samples.push(if signed { i32::from(v as i16) } else { i32::from(v) });
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
+        if bits == 8 {
+            while remaining > 0 {
+                let take = remaining.min(buf.len());
+                r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
+                samples.extend(buf[..take].iter().map(|&v| u16::from(v)));
+                remaining -= take;
             }
-            remaining -= take;
+        } else {
+            while remaining > 0 {
+                let take = remaining.min(buf.len() / 2);
+                let bytes = &mut buf[..take * 2];
+                r.read_exact(bytes).context("voxel data truncated")?;
+                if big_endian {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)));
+                } else {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
+                }
+                remaining -= take;
+            }
         }
-    }
+        Volume::from_u16_vec(depth, h, w, bits, samples)?
+    };
     let mut extra = [0u8; 1];
     if r.read(&mut extra)? > 0 {
         bail!("trailing bytes after the voxel data are not supported");
     }
-    let volume = Volume::new(depth, h, w, bits, signed, samples)?;
     Ok(Nifti { header, volume, big_endian })
 }
 
@@ -151,27 +175,36 @@ impl Nifti {
         let (&big, header) = rest.split_first().context("truncated NIfTI metadata")?;
         w.write_all(header)?;
         let mut buf = [0u8; 65536];
-        if volume.bits() <= 8 {
-            for chunk in volume.samples().chunks(buf.len()) {
-                for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                    *dst = s as u8;
+        macro_rules! write_slice {
+            ($samples:expr) => {
+                if volume.bits() <= 8 {
+                    for chunk in $samples.chunks(buf.len()) {
+                        for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                            *dst = s as u8;
+                        }
+                        w.write_all(&buf[..chunk.len()])?;
+                    }
+                } else if big == 1 {
+                    for chunk in $samples.chunks(buf.len() / 2) {
+                        for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                            *dst = s.to_be_bytes();
+                        }
+                        w.write_all(&buf[..chunk.len() * 2])?;
+                    }
+                } else {
+                    for chunk in $samples.chunks(buf.len() / 2) {
+                        for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                            *dst = s.to_le_bytes();
+                        }
+                        w.write_all(&buf[..chunk.len() * 2])?;
+                    }
                 }
-                w.write_all(&buf[..chunk.len()])?;
-            }
-        } else if big == 1 {
-            for chunk in volume.samples().chunks(buf.len() / 2) {
-                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                    *dst = (s as u16).to_be_bytes();
-                }
-                w.write_all(&buf[..chunk.len() * 2])?;
-            }
-        } else {
-            for chunk in volume.samples().chunks(buf.len() / 2) {
-                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                    *dst = (s as u16).to_le_bytes();
-                }
-                w.write_all(&buf[..chunk.len() * 2])?;
-            }
+            };
+        }
+        if let Some(s) = volume.as_i16() {
+            write_slice!(s);
+        } else if let Some(s) = volume.as_u16() {
+            write_slice!(s);
         }
         Ok(())
     }
@@ -209,7 +242,7 @@ mod tests {
         let bytes = file(4, [3, 4, 3, 2], &data);
         let n = read(&bytes).unwrap();
         assert_eq!((n.volume.depth(), n.volume.height(), n.volume.width()), (2, 3, 4));
-        assert_eq!(n.volume.samples()[1], -600);
+        assert_eq!(n.volume.sample(1), -600);
         assert_eq!(Nifti::restore(&n.metadata(), &n.volume).unwrap(), bytes);
     }
 

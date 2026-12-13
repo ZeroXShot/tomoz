@@ -8,7 +8,8 @@ use tomoz_codec::Volume;
 const MAX_HEADER_LEN: usize = 1 << 20;
 
 /// Streams a 2-D `(H, W)` or 3-D `(Z, H, W)` C-ordered array of `u1`, `i1`,
-/// `u2` or `i2` samples from `r` without buffering the whole file in memory.
+/// `u2` or `i2` samples from `r` directly into 16-bit [`Volume`] storage
+/// without buffering the whole file in memory.
 pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
     let mut prefix = [0u8; 10];
     r.read_exact(&mut prefix).map_err(|_| anyhow::anyhow!("not a .npy file"))?;
@@ -58,34 +59,57 @@ pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
         ">i2" => (16, true, true),
         other => bail!("unsupported dtype {other}: Tomoz codes 8- and 16-bit integers"),
     };
-    let mut samples = Vec::new();
-    samples.try_reserve_exact(n).context("cannot allocate volume samples")?;
     let mut buf = [0u8; 65536];
     let mut remaining = n;
-    if bits == 8 {
-        while remaining > 0 {
-            let take = remaining.min(buf.len());
-            r.read_exact(&mut buf[..take]).context("array data truncated")?;
-            if signed {
-                samples.extend(buf[..take].iter().map(|&v| i32::from(v as i8)));
-            } else {
-                samples.extend(buf[..take].iter().map(|&v| i32::from(v)));
+    if signed {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(n).context("cannot allocate volume samples")?;
+        if bits == 8 {
+            while remaining > 0 {
+                let take = remaining.min(buf.len());
+                r.read_exact(&mut buf[..take]).context("array data truncated")?;
+                samples.extend(buf[..take].iter().map(|&v| i16::from(v as i8)));
+                remaining -= take;
             }
-            remaining -= take;
+        } else {
+            while remaining > 0 {
+                let take = remaining.min(buf.len() / 2);
+                let bytes = &mut buf[..take * 2];
+                r.read_exact(bytes).context("array data truncated")?;
+                if big {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c)));
+                } else {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)));
+                }
+                remaining -= take;
+            }
         }
+        Ok(Volume::from_i16_vec(depth, height, width, bits, samples)?)
     } else {
-        while remaining > 0 {
-            let take = remaining.min(buf.len() / 2);
-            let bytes = &mut buf[..take * 2];
-            r.read_exact(bytes).context("array data truncated")?;
-            for &c in bytes.as_chunks::<2>().0 {
-                let v = if big { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) };
-                samples.push(if signed { i32::from(v as i16) } else { i32::from(v) });
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(n).context("cannot allocate volume samples")?;
+        if bits == 8 {
+            while remaining > 0 {
+                let take = remaining.min(buf.len());
+                r.read_exact(&mut buf[..take]).context("array data truncated")?;
+                samples.extend(buf[..take].iter().map(|&v| u16::from(v)));
+                remaining -= take;
             }
-            remaining -= take;
+        } else {
+            while remaining > 0 {
+                let take = remaining.min(buf.len() / 2);
+                let bytes = &mut buf[..take * 2];
+                r.read_exact(bytes).context("array data truncated")?;
+                if big {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)));
+                } else {
+                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
+                }
+                remaining -= take;
+            }
         }
+        Ok(Volume::from_u16_vec(depth, height, width, bits, samples)?)
     }
-    Ok(Volume::new(depth, height, width, bits, signed, samples)?)
 }
 
 /// Reads a 2-D (H, W) or 3-D (Z, H, W) C-ordered array of `u1`, `i1`, `u2` or
@@ -123,19 +147,37 @@ pub fn write_writer<W: Write>(v: &Volume, mut w: W) -> Result<()> {
     w.write_all(&(header.len() as u16).to_le_bytes())?;
     w.write_all(header.as_bytes())?;
     let mut buf = [0u8; 65536];
-    if v.bits() <= 8 {
-        for chunk in v.samples().chunks(buf.len()) {
-            for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                *dst = s as u8;
+    if let Some(samples) = v.as_i16() {
+        if v.bits() <= 8 {
+            for chunk in samples.chunks(buf.len()) {
+                for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                    *dst = s as u8;
+                }
+                w.write_all(&buf[..chunk.len()])?;
             }
-            w.write_all(&buf[..chunk.len()])?;
+        } else {
+            for chunk in samples.chunks(buf.len() / 2) {
+                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = s.to_le_bytes();
+                }
+                w.write_all(&buf[..chunk.len() * 2])?;
+            }
         }
-    } else {
-        for chunk in v.samples().chunks(buf.len() / 2) {
-            for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                *dst = (s as u16).to_le_bytes();
+    } else if let Some(samples) = v.as_u16() {
+        if v.bits() <= 8 {
+            for chunk in samples.chunks(buf.len()) {
+                for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                    *dst = s as u8;
+                }
+                w.write_all(&buf[..chunk.len()])?;
             }
-            w.write_all(&buf[..chunk.len() * 2])?;
+        } else {
+            for chunk in samples.chunks(buf.len() / 2) {
+                for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = s.to_le_bytes();
+                }
+                w.write_all(&buf[..chunk.len() * 2])?;
+            }
         }
     }
     Ok(())
@@ -145,7 +187,7 @@ pub fn write_writer<W: Write>(v: &Volume, mut w: W) -> Result<()> {
 #[cfg(test)]
 pub fn write(v: &Volume) -> Vec<u8> {
     let elem = if v.bits() <= 8 { 1 } else { 2 };
-    let mut out = Vec::with_capacity(128 + v.samples().len() * elem);
+    let mut out = Vec::with_capacity(128 + v.len() * elem);
     let _ = write_writer(v, &mut out);
     out
 }

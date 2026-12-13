@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use md5::{Digest as _, Md5};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::Sha256;
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet};
 
 use crate::cache::{Cache, CacheKey, Cached};
 use crate::metrics::Metrics;
@@ -783,18 +783,8 @@ impl Store {
             let Cached::Slab(volume) = cached_slab else {
                 return Err(StoreError::Corrupt(format!("cache type mismatch for slab {first_slab}")));
             };
-            let plane = volume.height() * volume.width();
-            let lo = (range.start - first_slab * slab) * plane;
-            let hi = (range.end - first_slab * slab) * plane;
-            Volume::new(
-                range.len(),
-                volume.height(),
-                volume.width(),
-                volume.bits(),
-                volume.signed(),
-                volume.samples()[lo..hi].to_vec(),
-            )
-            .map_err(|e| StoreError::Corrupt(e.to_string()))?
+            let local = (range.start - first_slab * slab)..(range.end - first_slab * slab);
+            volume.slice_range(local).map_err(|e| StoreError::Corrupt(e.to_string()))?
         } else {
             tomoz_codec::decode_slices(stack_bytes, &options, range).map_err(|e| StoreError::Corrupt(e.to_string()))?
         };

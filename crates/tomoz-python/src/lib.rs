@@ -63,7 +63,7 @@ fn codec_err(e: tomoz_codec::Error) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-/// Converts a 2-D or 3-D integer array to a volume.
+/// Converts a 2-D or 3-D integer array directly to 16-bit [`Volume`] storage.
 fn to_volume(array: &Bound<'_, PyAny>, bits: Option<u8>) -> PyResult<Volume> {
     let shape = |a: &[usize]| -> PyResult<(usize, usize, usize)> {
         match *a {
@@ -72,36 +72,49 @@ fn to_volume(array: &Bound<'_, PyAny>, bits: Option<u8>) -> PyResult<Volume> {
             _ => Err(PyValueError::new_err("expected a 2-D (rows, columns) or 3-D (slices, rows, columns) array")),
         }
     };
-    macro_rules! convert {
-        ($t:ty, $width:expr, $signed:expr) => {
-            if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, $t>>() {
-                let (d, h, w) = shape(a.shape())?;
-                let samples: Vec<i32> = a.as_array().iter().map(|&v| i32::from(v)).collect();
-                let bits = bits.unwrap_or($width);
-                return Volume::new(d, h, w, bits, $signed, samples).map_err(codec_err);
-            }
-        };
+    if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, u8>>() {
+        let (d, h, w) = shape(a.shape())?;
+        let samples: Vec<u16> = a.as_array().iter().map(|&v| u16::from(v)).collect();
+        return Volume::from_u16_vec(d, h, w, bits.unwrap_or(8), samples).map_err(codec_err);
     }
-    convert!(u8, 8, false);
-    convert!(i8, 8, true);
-    convert!(u16, 16, false);
-    convert!(i16, 16, true);
+    if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, i8>>() {
+        let (d, h, w) = shape(a.shape())?;
+        let samples: Vec<i16> = a.as_array().iter().map(|&v| i16::from(v)).collect();
+        return Volume::from_i16_vec(d, h, w, bits.unwrap_or(8), samples).map_err(codec_err);
+    }
+    if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, u16>>() {
+        let (d, h, w) = shape(a.shape())?;
+        let samples: Vec<u16> = a.as_array().iter().copied().collect();
+        return Volume::from_u16_vec(d, h, w, bits.unwrap_or(16), samples).map_err(codec_err);
+    }
+    if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, i16>>() {
+        let (d, h, w) = shape(a.shape())?;
+        let samples: Vec<i16> = a.as_array().iter().copied().collect();
+        return Volume::from_i16_vec(d, h, w, bits.unwrap_or(16), samples).map_err(codec_err);
+    }
     Err(PyTypeError::new_err("expected a NumPy array of uint8, int8, uint16 or int16"))
 }
 
-fn to_array<'py>(py: Python<'py>, v: &Volume) -> PyResult<Bound<'py, PyAny>> {
+fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
     let shape = [v.depth(), v.height(), v.width()];
-    macro_rules! make {
-        ($t:ty) => {{
-            let data: Vec<$t> = v.samples().iter().map(|&s| s as $t).collect();
-            Ok(PyArray1::<$t>::from_vec(py, data).reshape(shape)?.into_any())
-        }};
-    }
     match (v.bits() <= 8, v.signed()) {
-        (true, false) => make!(u8),
-        (true, true) => make!(i8),
-        (false, false) => make!(u16),
-        (false, true) => make!(i16),
+        (true, false) => {
+            let data: Vec<u8> = v.as_u16().expect("unsigned").iter().map(|&s| s as u8).collect();
+            Ok(PyArray1::<u8>::from_vec(py, data).reshape(shape)?.into_any())
+        }
+        (true, true) => {
+            let data: Vec<i8> = v.as_i16().expect("signed").iter().map(|&s| s as i8).collect();
+            Ok(PyArray1::<i8>::from_vec(py, data).reshape(shape)?.into_any())
+        }
+        // Zero-copy move of decoded 16-bit buffers directly into NumPy.
+        (false, false) => {
+            let data = v.into_u16().expect("unsigned");
+            Ok(PyArray1::<u16>::from_vec(py, data).reshape(shape)?.into_any())
+        }
+        (false, true) => {
+            let data = v.into_i16().expect("signed");
+            Ok(PyArray1::<i16>::from_vec(py, data).reshape(shape)?.into_any())
+        }
     }
 }
 
@@ -153,7 +166,7 @@ fn decode<'py>(
             tomoz_codec::decode(data, &options)
         })
         .map_err(codec_err)?;
-    to_array(py, &volume)
+    to_array(py, volume)
 }
 
 /// Decompresses slices `start..end` of a volume, decoding only the tiles that
@@ -180,7 +193,7 @@ fn decode_slices<'py>(
             tomoz_codec::decode_slices(data, &options, start..end)
         })
         .map_err(codec_err)?;
-    to_array(py, &volume)
+    to_array(py, volume)
 }
 
 /// The header of a container as a dict.

@@ -64,7 +64,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn sample_bytes(v: &Volume) -> Vec<u8> {
-    v.samples().iter().flat_map(|&s| (s as u16).to_le_bytes()).collect()
+    if let Some(s) = v.as_i16() {
+        s.iter().flat_map(|&x| x.to_le_bytes()).collect()
+    } else {
+        v.as_u16().unwrap().iter().flat_map(|&x| x.to_le_bytes()).collect()
+    }
 }
 
 #[test]
@@ -109,8 +113,7 @@ fn containers_are_identical_everywhere() {
         assert_eq!(decode(&bytes, &decode_options).unwrap(), volume, "{name}: round trip");
         let depth = volume.depth();
         let part = decode_slices(&bytes, &decode_options, depth / 2..depth).unwrap();
-        let plane = volume.height() * volume.width();
-        assert_eq!(part.samples(), &volume.samples()[depth / 2 * plane..], "{name}: slices");
+        assert_eq!(part, volume.slice_range(depth / 2..depth).unwrap(), "{name}: slices");
 
         let container_sha = hex(&Sha256::digest(&bytes));
         if bless {
