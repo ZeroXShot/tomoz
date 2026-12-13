@@ -128,8 +128,9 @@ io.write_seg(seg, "pred.tmz", props)      # or "pred.nii.gz"
   `.nii.gz` volumes, `convert` reports them and exits with status `2` instead
   of creating a mixed-format dataset.
 - **Intensity scaling (`scl_slope` / `scl_inter`):** preserved verbatim in the
-  embedded header; `TomozIO.read_images` applies non-identity scaling to
-  `float32` on read (matching `NibabelIO`), while `read_seg` reads raw integer
-  labels.
+  embedded header; `TomozIO.read_images` applies non-identity scaling and
+  returns `float32` (matching `SimpleITKIO` and `NibabelIO`), while `read_seg`
+  decodes the raw label values without scaling into `float32` so nnU-Net v2's
+  in-place cropping (`nonzero_label = -1`) works under NumPy 2.
 
 See [examples/nnunet/](../examples/nnunet/) for a runnable end-to-end demo.

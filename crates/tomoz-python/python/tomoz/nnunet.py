@@ -73,7 +73,7 @@ __all__ = ["TomozIO"]
 
 def _properties_from_header(hdr: NiftiHeader) -> dict[str, Any]:
     return {
-        "spacing": hdr.spacing_zyx,
+        "spacing": list(hdr.spacing_zyx),
         "nifti_header": hdr.raw,
         "nifti_big_endian": hdr.big_endian,
         "affine": hdr.affine.tolist(),
@@ -128,12 +128,14 @@ class TomozIO(_BaseReaderWriter):
             images.append(arr)
             spacings.append(hdr.spacing_zyx)
         assert first_hdr is not None
-        stacked = np.stack(images, axis=0)
+        stacked = np.stack(images, axis=0).astype(np.float32, copy=False)
         return stacked, _properties_from_header(first_hdr)
 
     def read_seg(self, seg_fname: str) -> tuple[np.ndarray, dict[str, Any]]:
         arr, hdr = decode_nifti(seg_fname, apply_scaling=False)
-        return arr[np.newaxis, ...], _properties_from_header(hdr)
+        # Match SimpleITKIO/NibabelIO (float32): nnU-Net v2's crop_to_nonzero
+        # assigns -1 in place, which raises OverflowError on uint8 under NumPy 2.
+        return arr[np.newaxis, ...].astype(np.float32, copy=False), _properties_from_header(hdr)
 
     def write_seg(
         self,

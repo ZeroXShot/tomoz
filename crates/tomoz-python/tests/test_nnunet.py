@@ -162,11 +162,20 @@ def test_convert_and_verify_raw_dataset(tmp_path: Path):
     assert meta["file_ending"] == ".tmz"
     assert meta["overwrite_image_reader_writer"] == "TomozIO"
 
-    # TomozIO must decode datasets converted with any profile transparently.
+    # TomozIO must decode datasets converted with any profile transparently and
+    # match SimpleITKIO/NibabelIO conventions (float32 + list spacing).
     io = TomozIO()
     imgs, props = io.read_images([str(dst / "imagesTr" / "case01_0000.tmz")])
+    assert imgs.dtype == np.float32
+    assert isinstance(props["spacing"], list)
     assert np.array_equal(imgs[0], arr)
     assert np.allclose(props["spacing"], (2.5, 0.8, 0.8))
+
+    seg_read, _ = io.read_seg(str(dst / "labelsTr" / "case01.tmz"))
+    assert seg_read.dtype == np.float32
+    # nnU-Net v2's crop_to_nonzero writes -1 in-place into seg.
+    seg_read[seg_read == 0] = -1
+    assert np.any(seg_read == -1)
 
 
 def test_install_and_uninstall_reader_shim(tmp_path: Path):
