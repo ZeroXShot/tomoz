@@ -7,6 +7,8 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Added
 
 - Built-in predictor profiles (`fast`, `balanced`, `max`) across `tomoz-codec`
