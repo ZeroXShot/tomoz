@@ -92,14 +92,23 @@ class QuantSpec:
     out_shift: int
 
 
-def choose_quantization(net: TZ1Net, sample_q: torch.Tensor) -> QuantSpec:
-    """Picks scales from the float weights and the activations on a sample."""
+def choose_quantization(net: TZ1Net, sample_q: torch.Tensor, weight_quantile: float = 1.0) -> QuantSpec:
+    """Picks scales from the float weights and the activations on a sample.
+
+    When ``weight_quantile < 1.0`` (e.g. ``0.995``), isolated weight outliers
+    are allowed to clip gently to ``[-127, 127]`` during QAT so the bulk of the
+    layer gains an extra bit of integer precision.
+    """
     weight_exp, acc_exp, shifts = [], [], []
     in_exp = 4  # inputs are q = 16 * x
     x = sample_q / 16.0
     with torch.no_grad():
         for i, layer in enumerate(net.layers):
-            wmax = float(layer.weight.abs().max()) or 1e-3
+            absw = layer.weight.abs().flatten()
+            if weight_quantile < 1.0:
+                wmax = float(torch.quantile(absw, weight_quantile)) or 1e-3
+            else:
+                wmax = float(absw.max()) or 1e-3
             we = math.floor(math.log2(127.0 / wmax))
             weight_exp.append(we)
             acc_exp.append(we + in_exp)

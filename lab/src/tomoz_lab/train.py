@@ -55,12 +55,20 @@ def volume_samples(
     rng: np.random.Generator,
     index: int,
     max_slices: int | None = None,
+    thick_strides: tuple[int, ...] = (),
+    thick_ratio: float = 0.0,
 ) -> Samples | None:
     """Random samples from the slices of one volume (Z, H, W) of non-negative
     integers, treated as one tile: up to ``per_slice`` per 512 × 512 pixels of
     a slice (at most 40 times as many for large images such as mammograms),
     from at most ``max_slices`` random slices. None if no sample qualifies
-    (e.g. a 2-D image for the 3-D model)."""
+    (e.g. a 2-D image for the 3-D model).
+
+    When ``three_d`` is true and ``thick_strides`` is non-empty, an additional
+    ``thick_ratio`` fraction of samples is drawn using wider inter-slice steps
+    ``(z - s, z - 2*s)`` from the same training volume so the 3-D model learns
+    to handle thick-slice volumes gracefully.
+    """
     vol = vol.astype(np.int64)
     max_value = int(vol.max())
     t0 = int(vol[0, 0, 0])
@@ -70,17 +78,18 @@ def volume_samples(
         zs = sorted(int(z) for z in rng.choice(zs, size=max_slices, replace=False))
     h, w = vol.shape[1:]
     budget = per_slice * min(40, max(1, (h * w) // (512 * 512)))
-    for z in zs:
-        prev1 = vol[z - 1] if three_d else None
-        prev2 = vol[z - 2] if three_d and z >= 2 else None
-        n = min(h * w, int(budget * 1.5))
+
+    def sample_slice(z: int, prev1: np.ndarray | None, prev2: np.ndarray | None, slice_budget: int) -> None:
+        if slice_budget <= 0:
+            return
+        n = min(h * w, int(slice_budget * 1.5))
         flat_idx = rng.choice(h * w, size=n, replace=False)
         ys, xs = flat_idx // w, flat_idx % w
         f = F_.slice_features(vol[z], t0, prev1, prev2, points=(ys, xs))
         x = vol[z][ys, xs]
-        keep = np.nonzero(~(f.flat & (x == f.west)))[0][:budget]
+        keep = np.nonzero(~(f.flat & (x == f.west)))[0][:slice_budget]
         if len(keep) == 0:
-            continue
+            return
         parts.append(
             Samples(
                 inputs=f.inputs[keep],
@@ -92,6 +101,21 @@ def volume_samples(
                 volume=np.full(len(keep), index, dtype=np.int32),
             )
         )
+
+    for z in zs:
+        prev1 = vol[z - 1] if three_d else None
+        prev2 = vol[z - 2] if three_d and z >= 2 else None
+        sample_slice(z, prev1, prev2, budget)
+
+    if three_d and thick_strides and thick_ratio > 0.0 and vol.shape[0] > min(thick_strides):
+        per_stride_budget = max(1, int(budget * thick_ratio / len(thick_strides)))
+        for stride in thick_strides:
+            valid_zs = [z for z in zs if z >= stride]
+            for z in valid_zs:
+                prev1 = vol[z - stride]
+                prev2 = vol[z - 2 * stride] if z >= 2 * stride else vol[z - stride]
+                sample_slice(z, prev1, prev2, per_stride_budget)
+
     return Samples.concat(parts) if parts else None
 
 
@@ -103,6 +127,7 @@ class TrainConfig:
     quant_steps: int = 4_000
     lr: float = 4e-3
     quant_lr: float = 3e-4
+    weight_quantile: float = 1.0
     seed: int = 0
     threads: int = 0
     log_every: int = 1000
@@ -137,7 +162,8 @@ def train(train_set: Samples, val_set: Samples, n_in: int, cfg: TrainConfig) -> 
             loss.backward()
             opt.step()
             sched.step()
-            if step % cfg.log_every == 0 or step + 1 == steps:
+            eval_every = max(1, cfg.log_every // 2) if phase == "quant" else cfg.log_every
+            if step % eval_every == 0 or step + 1 == steps:
                 val_bits = evaluate_float(net, val_set) if len(val_set) > 0 else float(loss.detach())
                 if val_bits < best_val:
                     best_val = val_bits
@@ -164,7 +190,7 @@ def train(train_set: Samples, val_set: Samples, n_in: int, cfg: TrainConfig) -> 
     run(cfg.float_steps, cfg.lr, "float")
     log.info("float validation: %.4f bits/sample", evaluate_float(net, val_set))
     sample = torch.from_numpy(train_set.inputs[rng.integers(0, len(train_set), 200_000)]).float()
-    net.quant = choose_quantization(net, sample)
+    net.quant = choose_quantization(net, sample, weight_quantile=cfg.weight_quantile)
     log.info("quantisation: %s", net.quant)
     run(cfg.quant_steps, cfg.quant_lr, "quant")
     return net
@@ -230,14 +256,12 @@ def flat_statistics(vols, three_d: bool, slices_per_volume: int = 8) -> np.ndarr
         for z in np.unique(zs):
             if three_d and z == 0:
                 continue
-            f = F_.slice_features(
-                vol[z], t0, vol[z - 1] if three_d else None, vol[z - 2] if three_d and z >= 2 else None
-            )
-            eq = f.flat & (vol[z] == f.west)
+            flat_mask, west = F_.slice_flat(vol[z], t0, vol[z - 1] if three_d else None)
+            eq = flat_mask & (vol[z] == west)
             prev = np.zeros_like(eq)
             prev[:, 1:] = eq[:, :-1]
             for p in (0, 1):
-                sel = f.flat & (prev == bool(p))
+                sel = flat_mask & (prev == bool(p))
                 ctx = 2 * int(three_d) + p
                 counts[ctx, 0] += int((eq & sel).sum())
                 counts[ctx, 1] += int((~eq & sel).sum())

@@ -183,6 +183,23 @@ def slice_features(
     return SliceFeatures(inputs=inputs, r=r, a4=a4, near=near, flat=flat, west=west)
 
 
+def slice_flat(cur: np.ndarray, t0: int, prev1: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Computes only `(flat, west)` for a slice (exact match to `slice_features`)."""
+    h, w = cur.shape
+    c = pad_current(cur, t0)
+    n = c[PAD - 1 : PAD - 1 + h, PAD : PAD + w]
+    nw = c[PAD - 1 : PAD - 1 + h, PAD - 1 : PAD - 1 + w]
+    ne = c[PAD - 1 : PAD - 1 + h, PAD + 1 : PAD + 1 + w]
+    west = c[PAD : PAD + h, PAD - 1 : PAD - 1 + w]
+    flat = (n == west) & (nw == west) & (ne == west)
+    if prev1 is not None:
+        flat &= prev1 == west
+    else:
+        ww = c[PAD : PAD + h, PAD - 2 : PAD - 2 + w]
+        flat &= ww == west
+    return flat, west
+
+
 @dataclass
 class HeadOutput:
     """Predicted mean (1/16 units, clamped to the sample range) and log2 of

@@ -117,3 +117,15 @@ def test_points_match_full_slice():
     assert np.array_equal(pts.near, full.near[ys, xs])
     assert np.array_equal(pts.r, full.r[ys, xs])
     assert np.array_equal(pts.flat, full.flat[ys, xs])
+
+
+@pytest.mark.parametrize("three_d", [False, True])
+def test_slice_flat_matches_slice_features(three_d):
+    rng = np.random.default_rng(19 + int(three_d))
+    vol = rng.integers(0, 500, size=(2, 16, 18))
+    vol[:, 3:9, 4:12] = 123
+    p1 = vol[0] if three_d else None
+    full = F.slice_features(vol[1], int(vol[0, 0, 0]), p1, None)
+    flat, west = F.slice_flat(vol[1], int(vol[0, 0, 0]), p1)
+    assert np.array_equal(flat, full.flat)
+    assert np.array_equal(west, full.west)

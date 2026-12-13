@@ -43,12 +43,16 @@ def cmd_train(args: argparse.Namespace) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     exclude = set(filter(None, args.exclude.split(",")))
-    hidden = tuple(int(h) for h in args.hidden.split(","))
+    hidden = tuple(int(h) for h in args.hidden.split(",") if h.strip() and int(h) > 0)
+    thick_strides = tuple(int(s) for s in args.thick_strides.split(",") if s.strip() and int(s) > 1)
+    kinds = tuple(int(k) for k in args.kinds.split(",") if k.strip())
     report: dict = {
         "hidden": hidden,
         "excluded_collections": sorted(exclude),
         "per_slice": args.per_slice,
         "slices_2d": args.slices_2d,
+        "thick_strides": thick_strides,
+        "thick_ratio": args.thick_ratio,
         "steps": args.steps,
         "quant_steps": args.quant_steps,
         "seed": args.seed,
@@ -61,13 +65,23 @@ def cmd_train(args: argparse.Namespace) -> None:
     ]
     report["volumes"] = [name for name, _, _ in vols]
     log.info("%d training volumes", len(vols))
-    for kind in (3, 2):
+    for kind in kinds:
         three_d = kind == 3
         # The 2-D model codes 2-D images and only the first slice of each
         # tile of a volume: a few slices per volume represent the latter.
         max_slices = None if three_d else args.slices_2d
         parts = [
-            volume_samples(v, three_d, args.per_slice, rng, i, max_slices) for i, (_, _, v) in enumerate(vols)
+            volume_samples(
+                v,
+                three_d,
+                args.per_slice,
+                rng,
+                i,
+                max_slices,
+                thick_strides=thick_strides if three_d else (),
+                thick_ratio=args.thick_ratio if three_d else 0.0,
+            )
+            for i, (_, _, v) in enumerate(vols)
         ]
         samples = Samples.concat([p for p in parts if p is not None])
         order = rng.permutation(len(samples))
@@ -80,6 +94,7 @@ def cmd_train(args: argparse.Namespace) -> None:
             hidden=hidden,
             float_steps=args.steps,
             quant_steps=args.quant_steps,
+            weight_quantile=args.weight_quantile,
             seed=args.seed,
             threads=args.threads,
         )
@@ -88,9 +103,10 @@ def cmd_train(args: argparse.Namespace) -> None:
         mu16, ls8 = integer_predictions(inet, out_shift, val)
         flat = flat_statistics(vols, three_d)
         priors = estimate_priors(mu16, ls8, val.x, flat)
-        name = f"tz1-{kind}d-h{'x'.join(map(str, hidden))}"
+        arch = f"h{'x'.join(map(str, hidden))}" if hidden else "linear"
+        name = f"{args.name_prefix}-{kind}d-{arch}"
         data = model_bytes(kind, name, out_shift, inet, priors)
-        path = out / f"tz1-{kind}d.tzm"
+        path = out / f"{args.name_prefix}-{kind}d.tzm"
         path.write_bytes(data)
         bits = evaluate_integer(inet, out_shift, val)
         report["models"][f"{kind}d"] = {
@@ -161,11 +177,34 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--data", required=True, help="directory of volumes (.npy + .json)")
     t.add_argument("--out", required=True, help="output directory for .tzm files and the report")
     t.add_argument("--exclude", default="", help="comma-separated collections held out for testing")
-    t.add_argument("--hidden", default="48,48")
+    t.add_argument(
+        "--hidden",
+        default="48,48",
+        help="comma-separated hidden layer widths, or empty/0 for linear",
+    )
     t.add_argument("--steps", type=int, default=20_000)
     t.add_argument("--quant-steps", type=int, default=6_000)
     t.add_argument("--per-slice", type=int, default=3000)
     t.add_argument("--slices-2d", type=int, default=4, help="slices of each volume used for the 2-D model")
+    t.add_argument(
+        "--thick-strides",
+        default="",
+        help="extra 3-D inter-slice strides for thick-slice augmentation (e.g. 2,3,4)",
+    )
+    t.add_argument(
+        "--thick-ratio",
+        type=float,
+        default=0.0,
+        help="extra sample fraction for thick-slice strides",
+    )
+    t.add_argument("--name-prefix", default="tz1", help="prefix for exported model names and filenames")
+    t.add_argument("--kinds", default="3,2", help="comma-separated model kinds to train (3,2)")
+    t.add_argument(
+        "--weight-quantile",
+        type=float,
+        default=1.0,
+        help="weight quantile for QAT scaling (< 1.0 clips isolated outliers for extra precision)",
+    )
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--threads", type=int, default=0, help="PyTorch threads (0: all cores)")
     t.set_defaults(func=cmd_train)
