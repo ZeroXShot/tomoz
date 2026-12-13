@@ -7,6 +7,18 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- Codec (`tomoz-codec`): store `Volume` samples natively in 16 bits
+  (`Vec<u16>` for unsigned volumes, `Vec<i16>` for signed volumes) instead of
+  `Vec<i32>`, halving volume memory across the codec, CLI, DICOM archiver,
+  gateway slab cache (2× cache capacity), Python bindings (zero-copy 16-bit
+  NumPy decode) and WebAssembly heap. Added zero-copy constructors and
+  accessors (`from_u16_vec`, `from_i16_vec`, `as_u16`, `as_i16`, `into_u16`,
+  `into_i16`, `len`, `is_empty`, `sample`, `to_i32_vec`, `slice_range`) in
+  place of `samples()`/`into_samples()` (`Volume::new`, `from_u16` and
+  `from_i16` remain supported).
+
 ### Security
 
 - Gateway (`tomoz-gateway`): verify AWS SigV4 request headers and

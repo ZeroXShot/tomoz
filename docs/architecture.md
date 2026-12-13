@@ -130,18 +130,24 @@ macOS and Windows and in WebAssembly by the JavaScript tests).
 
 - **Codec.** Tiles are coded in parallel with rayon (`threads` option; the
   output does not depend on it). A tile allocates its working buffers (three
-  padded slice planes, row context, network scratch) once and reuses them for
-  every row. Decoding a whole volume holds the decoded tiles and the
-  assembled volume as `i32`, about 8 bytes per sample at peak; the sample
-  limit and fallible allocation bound what a hostile header can request.
+  padded `u16` slice planes, row context, 6 KiB L1-tiled network scratch) once
+  and reuses them for every row. Volumes are stored natively in 16 bits
+  (`u16` or `i16`) and tiles decode directly into disjoint regions of the
+  output buffer with on-the-fly unmapping and CRC-32C (~2 bytes per sample at
+  peak, plus the compressed stream); the sample limit and fallible allocation
+  bound what a hostile header can request.
 - **Gateway.** tokio runs the HTTP server; every store operation (SQLite,
   files, coding) runs on the blocking pool so the reactor never stalls.
-  Compaction runs on `workers` blocking tasks, one series each, deduplicated.
-  SQLite is in WAL mode behind one connection and a mutex: transactions are
-  short (index updates only — no I/O or coding inside them). Connections are
-  capped (`max_connections`), bodies are size-limited before being read.
+  Compaction runs on `workers` blocking tasks, one series each, deduplicated
+  with exponential failure backoff and graceful drain on shutdown. SQLite is
+  in WAL mode with a single serialised writer connection and a pool of
+  concurrent read-only connections; transactions are short (index updates only
+  — no I/O or coding inside them). Connections are capped (`max_connections`),
+  SigV4 headers and `Content-Length` are checked before bodies are buffered,
+  and header/body idle timeouts bound slow clients.
 - **Cache.** One LRU, bounded in bytes, shared by opened archives and decoded
-  slabs; entries are reference-counted so eviction never invalidates a reader.
+  16-bit slabs, with single-flight coalescing of concurrent misses; entries
+  are reference-counted so eviction never invalidates a reader.
 
 ## Integrity and failure handling
 
