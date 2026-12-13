@@ -209,11 +209,15 @@ impl ReadPool {
         let conn = match existing {
             Some(c) => c,
             None => {
+                // Open read-write so SQLite can map/recover WAL `-shm` files on
+                // every platform (including Windows), and enforce read-only
+                // semantics at the SQLite engine level with `query_only`.
                 let c = Connection::open_with_flags(
                     &self.path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 c.busy_timeout(std::time::Duration::from_secs(30))?;
+                c.execute_batch("PRAGMA query_only = ON;")?;
                 c
             }
         };
@@ -224,8 +228,10 @@ impl ReadPool {
 /// The store.
 pub struct Store {
     dir: PathBuf,
-    db: Mutex<Connection>,
+    // Declared before `db` so pooled read connections drop before the writer
+    // closes and checkpoints the WAL.
     readers: ReadPool,
+    db: Mutex<Connection>,
     ids: Ids,
     models: ModelSet,
     registry: Vec<Model>,
@@ -678,12 +684,18 @@ impl Store {
         // The index is read, then the file. A compaction, overwrite or delete
         // that commits in between removes the file the index pointed to; the
         // index has already moved on (to the archive, or to nothing), so
-        // looking again gives the current state.
+        // looking again gives the current state. On Windows, opening a file
+        // that another thread just marked for deletion yields PermissionDenied
+        // (ERROR_ACCESS_DENIED) or ERROR_SHARING_VIOLATION (32) rather than
+        // NotFound, so retry those too.
         let mut attempt = 0;
         loop {
             let location = self.locate(bucket, key)?;
             match self.read_located(bucket, key, location) {
-                Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && attempt < 4 => attempt += 1,
+                Err(StoreError::Io(e)) if is_concurrent_removal(&e) && attempt < 16 => {
+                    attempt += 1;
+                    std::thread::yield_now();
+                }
                 result => return result,
             }
         }
@@ -1230,6 +1242,17 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn is_concurrent_removal(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) {
+        return true;
+    }
+    false
 }
 
 #[derive(Default)]
