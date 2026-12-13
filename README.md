@@ -8,7 +8,7 @@
 <p align="center">
   <b>Learned, deterministic lossless compression for medical image volumes.</b><br>
   Byte-exact DICOM archives · an S3 gateway that compacts PACS storage in the background ·
-  Rust, Python and WebAssembly
+  nnU-Net v2 integration · Rust, Python and WebAssembly
 </p>
 
 <p align="center">
@@ -41,20 +41,26 @@ absent from the training data — every codec verified lossless on every
 series. Mean bits per voxel, and how much smaller Tomoz is (mean over
 series, 95 % bootstrap interval):
 
-| | CT · 12 series | MR · 9 | PET · 6 |
-|---|---|---|---|
-| **Tomoz** | **4.17** | **5.05** | **3.22** |
-| JPEG-XL, effort 7 | 4.37 · Tomoz −4.6 % [3.1, 6.2] | 5.20 · −3.5 % [0.0, 6.9] | 3.60 · −10.8 % [7.1, 14.8] |
-| JPEG-LS | 4.59 · −9.4 % | 5.60 · −11.5 % | 4.07 · −23.2 % |
-| JPEG 2000 (reversible) | 4.74 · −12.1 % | 5.64 · −11.8 % | 4.21 · −25.0 % |
-| HTJ2K | 5.06 · −17.9 % | 5.93 · −16.2 % | 4.40 · −28.2 % |
+| | CT · 12 series | MR · 9 | PET · 6 | 2-D · 10 | Encode / Decode (1T · 4T) |
+|---|---|---|---|---|---|
+| **Tomoz `max`** | **4.12** | **5.01** | **3.21** | **4.76** | 8.4 / 8.4 · 23.7 / 24.4 MB/s |
+| **Tomoz `balanced`** *(default)* | **4.17** | **5.05** | **3.22** | **4.77** | 13.9 / 13.9 · 37.8 / 39.9 MB/s |
+| **Tomoz `fast`** | 4.29 | 5.15 | 3.29 | 4.81 | **21.0 / 21.0 · 53.9 / 59.7 MB/s** |
+| JPEG-XL, effort 7 | 4.37 · −4.6 % (`max` −5.6 %) | 5.20 · −3.5 % (−4.3 %) | 3.60 · −10.8 % (−11.4 %) | 4.79 | 3.3 / 23.9 MB/s (1T) |
+| JPEG-LS | 4.59 · −9.4 % (−10.4 %) | 5.60 · −11.5 % (−12.3 %) | 4.07 · −23.2 % (−23.6 %) | 4.83 | 109 / 131 MB/s (1T) |
+| JPEG 2000 (reversible) | 4.74 · −12.1 % (−13.1 %) | 5.64 · −11.8 % (−12.6 %) | 4.21 · −25.0 % (−25.5 %) | 4.88 | 18.5 / 20.9 MB/s (1T) |
+| HTJ2K | 5.06 · −17.9 % (−18.8 %) | 5.93 · −16.2 % (−17.0 %) | 4.40 · −28.2 % (−28.6 %) | 5.08 | 121 / 261 MB/s (1T) |
 
-On radiographs and mammograms (2-D) Tomoz is on par with JPEG-XL (±1 %).
-One Arm Neoverse-N1 core encodes 9.8 MB/s and decodes 10.1 MB/s (JPEG-XL
-effort 7: 3.3 and 24 MB/s); four cores 26 and 28 MB/s. Real DICOM series
-held out from training, packed as archives: LIDC-IDRI CT, 107.9 MB → 46.1 MB
-and 107.4 MB → 41.3 MB, every file restored byte for byte.
-[Full results and protocol](docs/evaluation.md).
+Three built-in predictor profiles (`--profile fast|balanced|max`) write
+standard `TMZ1` v1 containers decoded automatically by every decoder:
+`balanced` is bit-identical to v0.1/v0.2 (now 13.9 MB/s per core, 38–40 MB/s on
+four Arm Neoverse-N1 cores), `fast` reaches 21 MB/s per core and 54–60 MB/s on
+four cores while still beating JPEG-XL e9 across TCIA and CHAOS, and `max`
+improves every cohort — including thick-slice 8 mm CT (MosMedData: 4.702 bps,
+beating JPEG-XL e7 on 34/45 series) and 2-D radiography/mammography (4.763
+bps). Real DICOM series held out from training, packed as archives: LIDC-IDRI
+CT, 107.9 MB → 46.1 MB and 107.4 MB → 41.3 MB, every file restored byte for
+byte. [Full results and protocol](docs/evaluation.md).
 
 ## What is in the box
 
@@ -64,7 +70,7 @@ and 107.4 MB → 41.3 MB, every file restored byte for byte.
 | **DICOM archives** (`tomoz-archive`) | A series in one `.tmzd` file, every DICOM file restored byte for byte (headers, padding, private tags, odd bit layouts) |
 | **S3 gateway** (`tomoz serve`) | Point Orthanc, dcm4chee or any S3 client at it; it stores uploads, compacts quiet series into archives after verifying them, and serves the original bytes |
 | **CLI** (`tomoz`) | Encode/decode `.npy` and NIfTI, pack/unpack DICOM, benchmark |
-| **Python** (`pip install tomoz`) | NumPy in, NumPy out; DICOM archives; abi3 wheels for Linux, macOS and Windows |
+| **Python** (`pip install tomoz`) | NumPy in, NumPy out; DICOM archives; NIfTI-1 bridge and `TomozIO` reader/writer for [nnU-Net v2](docs/nnunet.md); abi3 wheels for Linux, macOS and Windows |
 | **JavaScript** (`npm install @zeroxshot/tomoz`) | WebAssembly build for browsers and Node.js, and a [viewer](crates/tomoz-wasm/js/demo/) that decodes in the page |
 | **Lab** (`lab/`) | Public TCIA datasets pinned by hash, quantisation-aware training, golden vectors, the benchmark |
 
@@ -74,10 +80,12 @@ and 107.4 MB → 41.3 MB, every file restored byte for byte.
 
 ```sh
 cargo install tomoz-cli
-tomoz encode ct.npy                 # → ct.npy.tmz
+tomoz encode ct.npy                            # → ct.npy.tmz (balanced profile)
+tomoz --profile fast encode ct.npy             # → 54–60 MB/s on 4 cores
+tomoz --profile max encode ct.npy              # → maximum compression
 tomoz decode ct.npy.tmz -o back.npy
 tomoz dicom pack series/ -o series.tmzd
-tomoz dicom unpack series.tmzd -o restored/   # identical files
+tomoz dicom unpack series.tmzd -o restored/    # identical files
 ```
 
 **Python** (`pip install tomoz`):
@@ -110,6 +118,20 @@ docker compose up -d --build
 
 See [examples/orthanc](examples/orthanc/README.md) and the
 [gateway documentation](docs/gateway.md).
+
+**nnU-Net v2** replacing `.nii.gz` in `nnUNet_raw` (while keeping Blosc2
+`.b2nd` for preprocessed GPU training):
+
+```sh
+pip install tomoz
+python -m tomoz.nnunet install
+python -m tomoz.nnunet convert "$nnUNet_raw/Dataset001_Task" \
+  --out "$nnUNet_raw/Dataset002_Task_TMZ"
+nnUNetv2_plan_and_preprocess -d 2 --verify_dataset_integrity
+```
+
+See [examples/nnunet](examples/nnunet/README.md) and the
+[nnU-Net v2 integration guide](docs/nnunet.md).
 
 ## How it works
 
@@ -192,8 +214,8 @@ crates/
   tomoz-wasm      WebAssembly build, JavaScript API and viewer
 lab/              datasets, training, evaluation (Python)
 fuzz/             fuzz targets (cargo fuzz)
-docs/             architecture, format, gateway, evaluation, decisions
-examples/         Orthanc + Tomoz with Docker Compose
+docs/             architecture, format, gateway, nnunet, evaluation, decisions
+examples/         Orthanc + Tomoz (Docker Compose), nnU-Net v2 dataset workflow
 eval/             published evaluation results
 ```
 
@@ -202,6 +224,7 @@ eval/             published evaluation results
 [Architecture](docs/architecture.md) ·
 [Format specification](docs/format.md) ·
 [S3 gateway](docs/gateway.md) ·
+[nnU-Net v2](docs/nnunet.md) ·
 [Evaluation](docs/evaluation.md) ·
 [Design decisions](docs/decisions/README.md) ·
 [Security](SECURITY.md) ·
@@ -212,12 +235,13 @@ eval/             published evaluation results
 - Lossless only, and only for native (uncompressed) grayscale pixel data of
   up to 16 bits; colour and already-compressed DICOM files are stored with
   zstd, byte-exact but without Tomoz's gain.
-- On single 2-D images (radiographs, mammograms) Tomoz is roughly on par with
-  JPEG-XL at high effort; its advantage is on volumes.
-- Speed: about 10 MB/s per core encoding and decoding with the AArch64
-  dot-product kernel (Neoverse N1), five times less with the portable scalar
-  kernel; the AVX2 kernel is tested for exactness but not yet benchmarked.
-  Fine for archiving and viewing, not for real-time video.
+- On single 2-D images (radiographs, mammograms) Tomoz is closely matched with
+  JPEG-XL (`max` averages 4.76 vs 4.79 bps); its largest advantage is on 3-D
+  volumes.
+- Speed: 13.9 MB/s per core (`balanced`, 38–40 MB/s on 4 cores) or 21.0 MB/s
+  per core (`fast`, 54–60 MB/s on 4 cores) with the AArch64 dot-product kernel
+  (Neoverse N1); fine for archiving, preprocessing and viewing, not for
+  real-time video or random `float32` patch loading (leave that to Blosc2).
 - The gateway is a single node; it is not a distributed object store.
 
 ## Licence and data

@@ -7,6 +7,26 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Built-in predictor profiles (`fast`, `balanced`, `max`) across `tomoz-codec`
+  (`Profile`, `EncodeOptions::with_profile`, `ModelSet::for_profile`,
+  `ModelSet::builtin_registry`), `tomoz` CLI (`--profile`), `tomoz-gateway`
+  (`compaction.profile`), Python (`profile=` on `encode`, `pack_dicom`,
+  `builtin_models`) and WebAssembly/JS (`tomoz_encode_with_profile`,
+  `encode(..., { profile })`). All profiles write standard `TMZ1` v1
+  containers decoded automatically by every decoder; `balanced` remains the
+  default and stays 100 % bit-identical to v0.1/v0.2.
+- First-class nnU-Net v2 integration (`tomoz.nifti`, `tomoz.nnunet`,
+  `tomoz-nnunet` CLI, `docs/nnunet.md`, `examples/nnunet/`): byte-exact
+  NIfTI-1 bridge interoperable with the Rust CLI's `b"nifti1\0\0"` metadata
+  envelope, `TomozIO` (`BaseReaderWriter`) for `nnUNet_raw`, dataset converter
+  and verifier, and `nnunetv2.imageio` shim installer.
+- Lab (`tomoz-lab`): multi-spacing slice-stride augmentation
+  (`--thick-strides`, `--thick-ratio`), outlier-aware QAT weight scaling
+  (`--weight-quantile`), flexible hidden topologies (including single-layer
+  and linear models), and fast `slice_flat` flat-region statistics.
+
 ### Changed
 
 - Codec (`tomoz-codec`): store `Volume` samples natively in 16 bits
@@ -45,11 +65,14 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 - Codec (`tomoz-codec`): skip feature quantisation and neural network
   evaluation on candidate-flat background rows and margins (100 % bit-identical
   output); tile feature packing in 16-pixel strips with SIMD 16×16 transpose,
-  a reciprocal LUT for `2²² / a4`, branch-free `ilog2_8_u32`, `u16` tile
-  planes (halving per-thread cache working set), and register-carried left
-  neighbours; eliminate full-volume intermediate copies on both encode and
-  decode (halving peak RSS on large volumes), run volume SHA-256 alongside tile
-  encoding, stream CRC-32C during decode, and reuse stack buffers for hashing.
+  a reciprocal LUT for `2²² / a4`, branch-free `ilog2_8_u32` (cached per row
+  to avoid recomputing in the linear head), shortened decode critical path in
+  the linear head, per-row L1-hot unmapping and CRC-32C (`decode_rows_with`
+  instead of per-sample callbacks), `u16` tile planes (halving per-thread cache
+  working set), and register-carried left neighbours; eliminate full-volume
+  intermediate copies on both encode and decode (halving peak RSS on large
+  volumes), run volume SHA-256 alongside tile encoding, and reuse stack buffers
+  for hashing.
 - Neural runtime (`tomoz-nn`): 8×8 `NeonDot` kernel with linear weight layout
   and paired requantisation, 3× faster baseline `Neon` widening-multiply
   kernel, 4-sample batched `Avx2` kernel with vectorised widening/narrowing and
@@ -58,8 +81,8 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
   `transpose_16x16_into` across AArch64 NEON, x86-64 SSE2 and WASM SIMD128.
 - Entropy coder (`tomoz-entropy`): 16-bit vectorised `Cdf::update`,
   multiplication-free `N = 16` boundary arithmetic, reduced critical-path
-  multiplies in `Decoder::decode_symbol`, and loop-free fast paths in
-  `Encoder::shift_low` and bypass coding.
+  multiplies in `Decoder::decode_symbol`, loop-free fast paths in
+  `Encoder::shift_low`, and specialised `encode_bit` and `encode_bypass`.
 - Archive & CLI (`tomoz-archive`, `tomoz-cli`): extract DICOM stack samples
   lazily per stack (avoiding holding all stacks' `Vec<i32>` in memory at once),
   cap zstd level for already-compressed (`Encapsulated`/`Deflated`) instances,

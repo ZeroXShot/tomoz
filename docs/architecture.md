@@ -64,12 +64,13 @@ Tomoz is designed around five constraints:
 | `tomoz-archive` | `.tmzd` archives: series → stacks → Tomoz, everything else zstd | Byte-exact restoration, SHA-256 per file |
 | `tomoz-gateway` | S3-compatible server with background compaction | tokio + hyper, SQLite (WAL), LRU cache, Prometheus metrics |
 | `tomoz-cli` | `tomoz` command: encode/decode `.npy`/NIfTI, DICOM archives, benchmarks, `serve` | |
-| `tomoz-python` | Python bindings (PyO3, abi3 wheels) with NumPy arrays | Releases the GIL while coding |
+| `tomoz-python` | Python bindings (PyO3, abi3 wheels) with NumPy arrays, NIfTI-1 bridge and nnU-Net v2 `TomozIO` | Releases the GIL while coding; zero-copy 16-bit decode |
 | `tomoz-wasm` | WebAssembly build with a C ABI and a JavaScript wrapper | Browser and Node.js; demo viewer |
 
 The format specification is in [format.md](format.md); the gateway in
-[gateway.md](gateway.md); the evaluation in [evaluation.md](evaluation.md);
-design decisions in [decisions/](decisions/).
+[gateway.md](gateway.md); nnU-Net v2 integration in [nnunet.md](nnunet.md);
+the evaluation in [evaluation.md](evaluation.md); design decisions in
+[decisions/](decisions/).
 
 ## How a volume is coded
 
@@ -87,7 +88,11 @@ order:
    contrast. (Feeding absolute intensities made the models overfit to
    scanners; see [ADR 0003](decisions/0003-relative-inputs.md).)
 2. **Network.** A 12-input (first slice of a tile) or 30-input (other slices)
-   integer MLP with two hidden layers of 48 units outputs six numbers.
+   integer MLP outputs six numbers. Three built-in profiles trade speed
+   against ratio without changing the container format: `fast` (16 hidden
+   units, single layer), `balanced` (default, 48×48) and `max` (96×96,
+   trained with multi-spacing slice-stride augmentation and
+   radiography-balanced 2-D sampling).
 3. **Head.** Four outputs weight a linear predictor over the left neighbours
    (`W`, `WW`, `WWW`, relative to `r`), giving the predicted mean in 1/16
    units; two outputs give the log-scale of the residual distribution. The

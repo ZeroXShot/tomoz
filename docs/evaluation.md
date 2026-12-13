@@ -89,14 +89,33 @@ intervals:
 
 | Codec | Bits/sample | Tomoz saving | 95 % CI | Tomoz smaller | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| **Tomoz** (1 thread) | **4.392** | – | – | – | 9.8 | 10.1 |
-| Tomoz (4 threads) | 4.392 | – | – | – | 25.8 | 27.8 |
+| **Tomoz `balanced`** (1 thread, v0.1/v0.2 snapshot) | **4.392** | – | – | – | 9.8 | 10.1 |
+| Tomoz `balanced` (4 threads, v0.1/v0.2 snapshot) | 4.392 | – | – | – | 25.8 | 27.8 |
 | JPEG-XL e7 | 4.559 | 4.1 % | [2.5, 5.8] | 30/37 | 3.3 | 23.9 |
 | JPEG-XL e3 | 4.647 | 6.5 % | [4.5, 8.8] | 32/37 | 31.4 | 44.4 |
 | JPEG-LS | 4.817 | 10.0 % | [7.2, 13.0] | 34/37 | 109.1 | 130.8 |
 | JPEG 2000 | 4.909 | 11.4 % | [8.7, 14.1] | 37/37 | 18.5 | 20.9 |
 | HTJ2K | 5.171 | 16.1 % | [13.5, 18.8] | 37/37 | 121.4 | 260.6 |
 | zstd-19 | 6.320 | 31.2 % | [28.7, 33.6] | 37/37 | 1.9 | 261.9 |
+
+### Built-in predictor profiles (`fast`, `balanced`, `max`)
+
+All three profiles are trained strictly on the same 81 TCIA training volumes
+(zero test leakage) and verified 100 % lossless on all 102 test series
+(37 TCIA + 20 CHAOS + 45 MosMedData). Throughput is measured across all 37 TCIA
+series on Arm Neoverse-N1 (`neon-dot` kernel, actual sample byte width):
+
+| Profile | TCIA 37 | CT (12) | MR (9) | PET (6) | 2-D (10) | CHAOS (20) | MosMedData (45, 8 mm) | 1T Enc / Dec | 4T Enc / Dec |
+|---|---|---|---|---|---|---|---|---|---|
+| **`fast`** (`16`) | 4.479 | 4.293 | 5.154 | 3.291 | 4.806 | 4.322 (20/20 vs JXL e7) | 4.862 (44/45 vs JLS) | **21.0 / 21.0 MB/s** | **53.9 / 59.7 MB/s** |
+| **`balanced`** (`48×48`, default) | 4.392 | 4.166 | 5.052 | 3.218 | 4.772 | 4.158 (20/20 vs JXL e7) | 4.760 (45/45 vs JLS) | 13.9 / 13.9 MB/s | 37.8 / 39.9 MB/s |
+| **`max`** (`96×96`) | **4.363** | **4.121** | **5.011** | **3.205** | **4.763** | **4.122** (20/20, −9.4 % vs JXL e7) | **4.702** (**34/45**, −0.2 % vs JXL e7) | 8.4 / 8.4 MB/s | 23.7 / 24.4 MB/s |
+| JPEG-XL e7 (ref.) | 4.559 | 4.366 | 5.201 | 3.598 | 4.788 | 4.560 | 4.713 | 3.3 / 23.9 MB/s | – |
+| JPEG-XL e9 (ref.) | 4.536 | 4.297 | 5.169 | 3.581 | 4.825 | 4.487 | 4.673 | 0.8 / 23.9 MB/s | – |
+
+Across all 102 test volumes, `max` beats JPEG-XL e7 on **86/102** series
+(12/12 CT, 8/9 MR, 6/6 PET, 6/10 2-D, 20/20 CHAOS, 34/45 MosMedData), JPEG-LS
+on **100/102**, and JPEG 2000, HTJ2K, FFV1 and zstd-19 on **102/102**.
 
 ## Reading the results
 
