@@ -61,6 +61,11 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 - CLI (`tomoz-cli`): guard `.npy` shape/header bounds and cap `.nii.gz`
   decompression size against bombs; prevent silent path collisions when
   packing multiple directories or unpacking archives with duplicate names.
+- Dependencies: update `rusqlite` to 0.41 (`libsqlite3-sys` 0.39.1 / SQLite
+  3.54.1), `zstd` to 0.14.5 (`zstd-safe` 8.4.0, `zstd-sys` 2.2.0), `serde_json`
+  to 1.0.157, `tokio` to 1.54.2, `ctutils` to 0.4.9, `serde` to 1.0.230 and
+  `pin-project-lite` to 0.2.19 to resolve all RustSec advisories and yanked
+  crates.
 
 ### Performance
 
