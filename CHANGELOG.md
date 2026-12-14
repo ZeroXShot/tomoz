@@ -7,6 +7,8 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-14
+
 ### Fixed
 
 - Codec: 0.3.0 lowered the default sample limit of every decoder from 2³⁴ to
