@@ -86,9 +86,19 @@ def cmd_train(args: argparse.Namespace) -> None:
         samples = Samples.concat([p for p in parts if p is not None])
         order = rng.permutation(len(samples))
         n_val = min(200_000, len(samples) // 10)
-        val, tr = samples.subset(order[:n_val]), samples.subset(order[n_val:])
+        # Held-out samples in two halves: one selects the best checkpoint and
+        # estimates the priors, the other is only measured, so that the
+        # reported validation figure is not biased by those choices.
+        n_select = n_val // 2
+        select = samples.subset(order[:n_select])
+        held_out = samples.subset(order[n_select:n_val])
+        tr = samples.subset(order[n_val:])
         log.info(
-            "%s model: %d training samples, %d validation", "3-D" if three_d else "2-D", len(tr), len(val)
+            "%s model: %d training samples, %d for checkpoint selection, %d held out",
+            "3-D" if three_d else "2-D",
+            len(tr),
+            len(select),
+            len(held_out),
         )
         cfg = TrainConfig(
             hidden=hidden,
@@ -98,28 +108,30 @@ def cmd_train(args: argparse.Namespace) -> None:
             seed=args.seed,
             threads=args.threads,
         )
-        net = train(tr, val, F_.INPUTS_3D if three_d else F_.INPUTS_2D, cfg)
+        net = train(tr, select, F_.INPUTS_3D if three_d else F_.INPUTS_2D, cfg)
         inet, out_shift = export_integer(net)
-        mu16, ls8 = integer_predictions(inet, out_shift, val)
+        mu16, ls8 = integer_predictions(inet, out_shift, select)
         flat = flat_statistics(vols, three_d)
-        priors = estimate_priors(mu16, ls8, val.x, flat)
+        priors = estimate_priors(mu16, ls8, select.x, flat)
         arch = f"h{'x'.join(map(str, hidden))}" if hidden else "linear"
         name = f"{args.name_prefix}-{kind}d-{arch}"
         data = model_bytes(kind, name, out_shift, inet, priors)
         path = out / f"{args.name_prefix}-{kind}d.tzm"
         path.write_bytes(data)
-        bits = evaluate_integer(inet, out_shift, val)
+        bits = evaluate_integer(inet, out_shift, held_out)
         report["models"][f"{kind}d"] = {
             "file": path.name,
             "name": name,
             "id": model_id(data),
             "bytes": len(data),
             "validation_bits_per_sample": round(bits, 4),
+            "selection_bits_per_sample": round(evaluate_integer(inet, out_shift, select), 4),
+            "validation_samples": len(held_out),
             "training_samples": len(tr),
             "history": cfg.history,
         }
         log.info(
-            "wrote %s (%d bytes, id %s): %.4f bits/sample on validation",
+            "wrote %s (%d bytes, id %s): %.4f bits/sample on held-out validation",
             path,
             len(data),
             model_id(data),
@@ -160,6 +172,15 @@ def cmd_eval(args: argparse.Namespace) -> None:
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out / "summary.md").write_text(markdown(summary))
     print(markdown(summary))
+
+
+def cmd_profiles(args: argparse.Namespace) -> None:
+    from .evaluate import profiles, summarize_profiles
+
+    out = Path(args.out)
+    profiles(Path(args.data), out)
+    for name, groups in summarize_profiles(out).items():
+        print(name, " ".join(f"{g}={v:.3f}" for g, v in groups.items()))
 
 
 def cmd_golden(args: argparse.Namespace) -> None:
@@ -226,6 +247,11 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--models", help="directory with tz1-2d.tzm and tz1-3d.tzm (default: built-in models)")
     e.add_argument("--limit", type=int)
     e.set_defaults(func=cmd_eval)
+
+    pr = sub.add_parser("profiles", help="code the test split with every built-in predictor profile")
+    pr.add_argument("--data", required=True, help="directory of volumes (.npy + .json)")
+    pr.add_argument("--out", required=True, help="output CSV (e.g. ../eval/tz1/profiles.csv)")
+    pr.set_defaults(func=cmd_profiles)
 
     g = sub.add_parser("golden", help="write golden test vectors for the Rust codec")
     g.add_argument("out")

@@ -35,6 +35,77 @@ fn run(net: &Network, inputs: &[i8], batch: usize) -> Vec<i32> {
     out
 }
 
+/// Random inputs for `batch` samples of `width` values in rows of `stride`.
+fn inputs(width: usize, stride: usize, batch: usize, seed: u64) -> Vec<i8> {
+    let mut s = seed | 1;
+    let mut out = vec![0i8; batch * stride];
+    for row in out.chunks_mut(stride) {
+        for v in &mut row[..width] {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *v = (s >> 56) as u8 as i8;
+        }
+    }
+    out
+}
+
+/// Every kernel matches the scalar reference on the topologies of the
+/// released models (2-D and 3-D inputs; the hidden layers of the fast,
+/// balanced and max profiles) and on the widest layers, for batches on both
+/// sides of the internal batch tile (64 samples).
+#[test]
+fn released_topologies_match_scalar_across_batch_tiles() {
+    let topologies: [&[usize]; 9] = [
+        &[12, 16, 6],
+        &[30, 16, 6],
+        &[12, 48, 48, 6],
+        &[30, 48, 48, 6],
+        &[12, 96, 96, 6],
+        &[30, 96, 96, 6],
+        &[30, 6],
+        &[256, 256, 6],
+        &[100, 130, 70, 6],
+    ];
+    for (t, widths) in topologies.iter().enumerate() {
+        for shifts in [&[7u8, 9][..], &[11, 13], &[0, 4]] {
+            let layers = network(widths, shifts, 0x9E37_79B9_7F4A_7C15 ^ t as u64);
+            let reference = Network::with_kernel(layers.clone(), Kernel::Scalar).unwrap();
+            let stride = reference.input_stride();
+            for batch in [1, 3, 8, 63, 64, 65, 127, 128, 129, 200] {
+                let x = inputs(widths[0], stride, batch, (t * 1000 + batch) as u64);
+                let expected = run(&reference, &x, batch);
+                for kernel in Kernel::available() {
+                    let net = Network::with_kernel(layers.clone(), kernel).unwrap();
+                    assert_eq!(run(&net, &x, batch), expected, "kernel {kernel:?}, widths {widths:?}, batch {batch}");
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    #[test]
+    fn kernels_match_scalar_on_wide_layers_and_large_batches(
+        widths in prop::collection::vec(1usize..=256, 2..4),
+        shifts in prop::collection::vec(0u8..14, 1..4),
+        seed in any::<u64>(),
+        batch in 1usize..150,
+    ) {
+        let layers = network(&widths, &shifts, seed);
+        let reference = Network::with_kernel(layers.clone(), Kernel::Scalar).unwrap();
+        let stride = reference.input_stride();
+        let x = inputs(widths[0], stride, batch, seed.rotate_left(17));
+        let expected = run(&reference, &x, batch);
+        for kernel in Kernel::available() {
+            let net = Network::with_kernel(layers.clone(), kernel).unwrap();
+            prop_assert_eq!(&run(&net, &x, batch), &expected, "kernel {:?}", kernel);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
 

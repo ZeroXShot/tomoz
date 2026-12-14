@@ -18,8 +18,8 @@ DICOM archive (.tmzd / S3) ──▶ nnUNet_raw (.tmz) ──[TomozIO]──▶ 
                                                               nnUNetv2_train (batchgeneratorsv2 → GPU)
 ```
 
-- **Why Tomoz in `nnUNet_raw`:** 35–45 % smaller than `.nii.gz` on 16-bit
-  CT/MR/PET, faster multithreaded encoding than `gzip`, automatic SHA-256
+- **Why Tomoz in `nnUNet_raw`:** about 44 % smaller than `.nii.gz` on 16-bit
+  CT/MR/PET (25–58 % per volume on the TZ1 test set), faster multithreaded encoding than `gzip`, automatic SHA-256
   integrity checks, and the full NIfTI-1 header (`spacing`, `affine`, `qform`,
   `sform`, `scl_slope`, `scl_inter`) embedded inside the `.tmz` container
   (100 % compatible with `tomoz encode`/`decode` in the CLI).

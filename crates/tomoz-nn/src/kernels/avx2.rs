@@ -21,8 +21,11 @@ const MAX_PAIRS: usize = MAX_WIDTH / 2;
 #[target_feature(enable = "avx2")]
 fn widen_pairs(x: &[i8], out: &mut [i32; MAX_PAIRS]) {
     debug_assert!(x.len() <= MAX_WIDTH && x.len().is_multiple_of(16));
-    let chunks = x.len() / 16;
-    // SAFETY: `chunks * 16 == x.len() <= MAX_WIDTH` and `chunks * 8 <= MAX_PAIRS`.
+    // Bounding by `MAX_WIDTH` keeps this safe function sound for any input
+    // (callers always pass `in_pad <= MAX_WIDTH`, checked when a model loads).
+    let chunks = x.len().min(MAX_WIDTH) / 16;
+    // SAFETY: `chunks * 16 <= x.len()` and `chunks * 16 <= MAX_WIDTH`, so
+    // `chunks * 8 <= MAX_PAIRS`.
     unsafe {
         for g in 0..chunks {
             let xv = _mm_loadu_si128(x.as_ptr().add(g * 16).cast());

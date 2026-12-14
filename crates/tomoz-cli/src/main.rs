@@ -16,9 +16,16 @@ struct Cli {
     /// Built-in predictor profile (fast, balanced, max).
     #[arg(long, global = true, value_name = "PROFILE")]
     profile: Option<String>,
-    /// Model files (TZM1) to use instead of, and in addition to, the built-in models.
+    /// Model files (TZM1): each replaces the profile's model of the same kind
+    /// (2-D or 3-D) for encoding, and is added to the models available for
+    /// decoding.
     #[arg(long, global = true, value_name = "FILE")]
     model: Vec<PathBuf>,
+    /// Largest volume (or DICOM stack), in samples, decoded [default: 2^34,
+    /// 32 GiB of 16-bit samples]. Lower it when reading untrusted files: a
+    /// small file can describe a large constant volume.
+    #[arg(long, global = true, value_name = "SAMPLES")]
+    max_samples: Option<u64>,
     /// Log level (error, warn, info, debug, trace); `serve` defaults to info.
     #[arg(long, global = true)]
     log: Option<String>,
@@ -110,7 +117,7 @@ enum DicomCommand {
     },
     /// List the instances of an archive.
     Ls { archive: PathBuf },
-    /// Restore every instance in memory and check its SHA-256.
+    /// Restore every instance and check its SHA-256 (nothing is written).
     Verify { archive: PathBuf },
 }
 
@@ -207,6 +214,11 @@ fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let explicit_models = cli.profile.is_some() || !cli.model.is_empty();
     let (set, registry) = models(cli.profile.as_deref(), &cli.model)?;
+    // Files named on the command line are trusted like the user's own: the
+    // limit is that of Tomoz 0.1 and 0.2, which therefore decodes every
+    // container they wrote.
+    let max_samples = cli.max_samples.unwrap_or(tomoz_codec::TRUSTED_MAX_SAMPLES);
+    let decode_options = DecodeOptions { max_samples, ..DecodeOptions::with_registry(&registry) };
     match cli.command {
         Command::Encode { input, output, slab, stripe, no_packing } => {
             let (volume, metadata) = read_volume(&input)?;
@@ -230,7 +242,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Decode { input, output } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            let volume = tomoz_codec::decode(&bytes, &DecodeOptions::with_registry(&registry))?;
+            let volume = tomoz_codec::decode(&bytes, &decode_options)?;
             let name = output.to_string_lossy().to_lowercase();
             let metadata = if name.ends_with(".nii") || name.ends_with(".nii.gz") {
                 tomoz_codec::inspect(&bytes)?.metadata
@@ -270,7 +282,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Verify { input } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let t = Instant::now();
-            let volume = tomoz_codec::decode(&bytes, &DecodeOptions::with_registry(&registry))?;
+            let volume = tomoz_codec::decode(&bytes, &decode_options)?;
             println!(
                 "{}: ok ({} samples, decoded at {:.1} MB/s)",
                 input.display(),
@@ -278,7 +290,7 @@ fn run(cli: Cli) -> Result<()> {
                 volume.raw_bytes() as f64 / 1e6 / t.elapsed().as_secs_f64()
             );
         }
-        Command::Dicom(cmd) => dicom(cmd, set, &registry)?,
+        Command::Dicom(cmd) => dicom(cmd, set, &registry, max_samples)?,
         Command::Serve { config, print_config } => {
             let config = tomoz_gateway::Config::load(config.as_deref(), std::env::vars())?;
             if print_config {
@@ -316,7 +328,7 @@ fn run(cli: Cli) -> Result<()> {
             let (volume, _) = read_volume(&input)?;
             let kernel = set.three_d.network().kernel().name();
             let options = EncodeOptions { threads, ..EncodeOptions::with_models(set) };
-            let decode_options = DecodeOptions { threads, ..DecodeOptions::with_registry(&registry) };
+            let decode_options = DecodeOptions { threads, ..decode_options };
             let mut best_enc = f64::MAX;
             let mut best_dec = f64::MAX;
             let mut bytes = Vec::new();
@@ -411,8 +423,33 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
     (!p.as_os_str().is_empty()).then_some(p)
 }
 
+/// Paths for the instances of an archive, in instance order: the stored name
+/// when it is a safe relative path, and a unique fallback when it is not or
+/// when it repeats an earlier name.
+fn unpack_paths(names: &[&str]) -> Vec<PathBuf> {
+    let mut taken = std::collections::HashSet::with_capacity(names.len());
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut rel = safe_relative(name).unwrap_or_else(|| PathBuf::from(format!("instance-{i:06}.dcm")));
+            if taken.contains(&rel) {
+                let file_name = rel.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+                rel.set_file_name(format!("instance-{i:06}-{file_name}"));
+                let mut n = 1;
+                while taken.contains(&rel) {
+                    rel.set_file_name(format!("instance-{i:06}-{n}-{file_name}"));
+                    n += 1;
+                }
+            }
+            taken.insert(rel.clone());
+            rel
+        })
+        .collect()
+}
+
 #[allow(clippy::print_stdout)]
-fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
+fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model], max_samples: u64) -> Result<()> {
     let registry: Vec<Model> = registry.to_vec();
     match cmd {
         DicomCommand::Pack { inputs, output, zstd_level } => {
@@ -430,8 +467,10 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
             let (bytes, report) = tomoz_archive::pack(&refs, &options)?;
             let secs = t.elapsed().as_secs_f64();
             // Check before writing: an archive is only useful if it restores.
-            let archive = tomoz_archive::Archive::open(&bytes)?;
-            archive.restore_all(&registry).context("verification of the new archive failed")?;
+            drop(refs);
+            drop(data);
+            let archive = tomoz_archive::Archive::open(&bytes)?.with_max_samples(max_samples);
+            archive.verify(&registry).context("verification of the new archive failed")?;
             fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
             println!(
                 "{} files, {:.1} MB → {:.1} MB (ratio {:.2}) in {:.1} s: {} coded in {} stacks, {} stored{}",
@@ -448,23 +487,18 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
         }
         DicomCommand::Unpack { archive, output } => {
             let bytes = fs::read(&archive).with_context(|| format!("reading {}", archive.display()))?;
-            let a = tomoz_archive::Archive::open(&bytes)?;
-            let files = a.restore_all(&registry)?;
-            let mut written = std::collections::HashSet::with_capacity(files.len());
-            for (i, (entry, data)) in a.instances().iter().zip(files).enumerate() {
-                let mut rel =
-                    safe_relative(&entry.name).unwrap_or_else(|| PathBuf::from(format!("instance-{i:06}.dcm")));
-                if !written.insert(rel.clone()) {
-                    let file_name = rel.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy());
-                    rel.set_file_name(format!("instance-{i:06}-{file_name}"));
-                    written.insert(rel.clone());
-                }
-                let path = output.join(rel);
+            let a = tomoz_archive::Archive::open(&bytes)?.with_max_samples(max_samples);
+            let names: Vec<&str> = a.instances().iter().map(|e| e.name.as_str()).collect();
+            let paths = unpack_paths(&names);
+            // Files are written as they are restored: one decoded stack and
+            // a few files in memory at a time, whatever the archive holds.
+            a.restore_each(&registry, |i, data| -> Result<()> {
+                let path = output.join(&paths[i]);
                 if let Some(dir) = path.parent() {
                     fs::create_dir_all(dir)?;
                 }
-                fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
-            }
+                fs::write(&path, data).with_context(|| format!("writing {}", path.display()))
+            })?;
             println!("restored {} files into {}", a.instances().len(), output.display());
         }
         DicomCommand::Ls { archive } => {
@@ -485,14 +519,13 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
         }
         DicomCommand::Verify { archive } => {
             let bytes = fs::read(&archive).with_context(|| format!("reading {}", archive.display()))?;
-            let a = tomoz_archive::Archive::open(&bytes)?;
+            let a = tomoz_archive::Archive::open(&bytes)?.with_max_samples(max_samples);
             let t = Instant::now();
-            let files = a.restore_all(&registry)?;
-            let total: usize = files.iter().map(Vec::len).sum();
+            let total = a.verify(&registry)?;
             println!(
                 "{}: {} files ok ({:.1} MB restored in {:.2} s)",
                 archive.display(),
-                files.len(),
+                a.instances().len(),
                 total as f64 / 1e6,
                 t.elapsed().as_secs_f64()
             );
@@ -503,8 +536,21 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_relative;
+    use super::{safe_relative, unpack_paths};
     use std::path::PathBuf;
+
+    #[test]
+    fn unpack_paths_are_unique() {
+        let names = ["a/x.dcm", "a/x.dcm", "../evil", "instance-000001-x.dcm", "a/x.dcm", "a/instance-000001-x.dcm"];
+        let paths = unpack_paths(&names);
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "{paths:?}");
+        assert_eq!(paths[0], PathBuf::from("a/x.dcm"));
+        assert_eq!(paths[1], PathBuf::from("a/instance-000001-x.dcm"));
+        assert_eq!(paths[2], PathBuf::from("instance-000002.dcm"));
+        assert_eq!(paths[4], PathBuf::from("a/instance-000004-x.dcm"));
+        assert_eq!(paths[5], PathBuf::from("a/instance-000005-instance-000001-x.dcm"));
+    }
 
     #[test]
     fn archive_names_cannot_escape() {

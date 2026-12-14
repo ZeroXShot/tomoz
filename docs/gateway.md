@@ -33,13 +33,17 @@ Signature Version 4 in the `Authorization` header. Supported:
 | Listing | ListObjects (v1, marker) and ListObjectsV2 (continuation token, `start-after`), `prefix`, `delimiter` with common prefixes, `max-keys`, `encoding-type=url` |
 | Objects | PutObject, GetObject (with `Range: bytes=`), HeadObject, DeleteObject, DeleteObjects (quiet or verbose), CopyObject |
 | Multipart | CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload (ETag `"md5-of-md5s-N"`) |
-| Payloads | Signed (`x-amz-content-sha256` = hash), `UNSIGNED-PAYLOAD`, `aws-chunked` with per-chunk signatures, unsigned `aws-chunked` with trailers; `Content-MD5`; `x-amz-checksum-crc32`, `-crc32c` and `-sha256` as headers or trailers |
+| Payloads | Signed (`x-amz-content-sha256` = hash), `UNSIGNED-PAYLOAD`, `aws-chunked` with per-chunk signatures, unsigned `aws-chunked` with trailers; `Content-MD5`; every S3 checksum (`x-amz-checksum-crc32`, `-crc32c`, `-crc64nvme`, `-sha1`, `-sha256`) as headers or trailers; an unknown checksum algorithm is refused (`400 InvalidRequest`), never ignored |
 | Errors | S3 XML errors with the usual codes (`NoSuchKey`, `SignatureDoesNotMatch`, `RequestTimeTooSkewed`, `InvalidRange`, `EntityTooLarge`, …) and `x-amz-request-id` |
 
 Not supported: virtual-hosted addressing, presigned URLs, versioning, ACLs and
 bucket policies, object tags, lifecycle rules, server-side encryption,
 conditional requests, ListParts and ListMultipartUploads. Unsupported
 operations answer `501 NotImplemented`.
+
+Authorization is all or nothing: every access key of the credentials file
+can read, write and delete every bucket. The gateway serves one tenant; give
+each tenant its own gateway and `data_dir`.
 
 Compatibility is tested with boto3 against a running gateway in CI
 (`lab/tests/gateway_compat.py`), and the signature code against the examples
@@ -170,7 +174,17 @@ max_bytes = 536870912       # 512 MiB
 max_object_bytes = 4294967296
 max_keys = 1000
 max_connections = 1024
+max_request_buffer_bytes = 8589934592  # 8 GiB for request bodies, all connections
+max_samples = 17179869184   # 2^34: largest archive stack decoded
 ```
+
+Request bodies are held in memory until the request is answered. Each
+request reserves its declared length in `max_request_buffer_bytes` before its
+body is read, and waits (up to 60 s, then `503 SlowDown`) while other
+requests hold the budget, so concurrent uploads cannot exhaust memory; a
+body larger than the whole budget runs alone, and a body without a declared
+length (which S3 clients do not send) reserves `max_object_bytes`. On a small machine, lower both
+`max_object_bytes` and `max_request_buffer_bytes`.
 
 The credentials file holds one `ACCESS_KEY_ID:SECRET` per line (`#` starts a
 comment). Generate secrets randomly, e.g. `openssl rand -hex 32`, and keep the
@@ -179,7 +193,8 @@ file readable only by the service.
 ## Operations
 
 - **Health:** `GET /_tomoz/health` checks index connectivity and answers `ok`
-  (or `503 ServiceUnavailable`).
+  (or `503 ServiceUnavailable`); a success is reused for one second, so
+  frequent probes cost nothing.
 - **Metrics:** `GET /_tomoz/metrics` in the Prometheus text format:
 
   | Metric | Type | Meaning |
@@ -203,6 +218,13 @@ file readable only by the service.
 - **Backups:** stop the gateway (or use SQLite's online backup of
   `index.sqlite` followed by the files) and copy `data_dir`. The index must be
   restored together with the files it refers to.
+- **Leftovers and a lost index:** at startup the gateway deletes files of
+  `raw/`, `archives/` and `parts/` that the index does not refer to (left by
+  an operation interrupted before or after its index update). If the index
+  refers to no file at all while files are present (`index.sqlite` was
+  deleted, or replaced by an empty one), that is a lost index, not leftovers:
+  the gateway refuses to start and deletes nothing. Restore the index from
+  its backup, or move the directories away to start an empty store.
 - **Container:** see the [Dockerfile](../Dockerfile) and the
   [Orthanc example](../examples/orthanc/README.md).
 
@@ -211,8 +233,12 @@ file readable only by the service.
 - One node: the index is a local SQLite database, so there is no clustering.
   For availability, keep `data_dir` on replicated storage and restart the
   gateway elsewhere on failure.
-- A compaction holds the raw objects of one series in memory (plus the
-  archive), so very large series need correspondingly large memory.
+- A compaction holds the raw objects of one series in memory while it packs
+  them; it then frees them and verifies the archive one stack and a few
+  objects at a time. Very large series need correspondingly large memory.
+- Archives written with the `fast` or `max` profile need Tomoz 0.3 or later to
+  be read: keep `compaction.profile = "balanced"` while older versions read
+  the same data.
 - An archive whose objects are mostly overwritten keeps its file until the
   last of them goes; there is no re-compaction of sparse archives yet.
 - Listing is served from the index and scales with it; the S3 limit of 1000

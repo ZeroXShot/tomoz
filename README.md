@@ -52,13 +52,18 @@ series, 95 % bootstrap interval):
 | HTJ2K | 5.06 · −17.9 % (−18.8 %) | 5.93 · −16.2 % (−17.0 %) | 4.40 · −28.2 % (−28.6 %) | 5.08 | 121 / 261 MB/s (1T) |
 
 Three built-in predictor profiles (`--profile fast|balanced|max`) write
-standard `TMZ1` v1 containers decoded automatically by every decoder:
+standard `TMZ1` v1 containers, and every Tomoz 0.3 decoder reads all three
+(Tomoz 0.1 and 0.2 read only `balanced`, whose models they ship):
 `balanced` is bit-identical to v0.1/v0.2 (now 13.9 MB/s per core, 38–40 MB/s on
 four Arm Neoverse-N1 cores), `fast` reaches 21 MB/s per core and 54–60 MB/s on
-four cores while still beating JPEG-XL e9 across TCIA and CHAOS, and `max`
-improves every cohort — including thick-slice 8 mm CT (MosMedData: 4.702 bps,
-beating JPEG-XL e7 on 34/45 series) and 2-D radiography/mammography (4.763
-bps). Real DICOM series held out from training, packed as archives: LIDC-IDRI
+four cores while its TCIA mean stays below JPEG-XL e9's, and `max` lowers the
+mean of every cohort (on single volumes it is within 0.1 % of `balanced` at
+worst), including thick-slice 8 mm CT (MosMedData: 4.702 bps, beating JPEG-XL
+e7 on 34/45 series) and 2-D radiography/mammography (4.763 bps). The TCIA
+figures of every profile are reproduced byte for byte by
+`eval/tz1/profiles.csv`; the CHAOS, MosMedData and JPEG-XL e9 figures come
+from the paper's extended evaluation, whose data and scripts are not part of
+this repository. Real DICOM series held out from training, packed as archives: LIDC-IDRI
 CT, 107.9 MB → 46.1 MB and 107.4 MB → 41.3 MB, every file restored byte for
 byte. [Full results and protocol](docs/evaluation.md).
 

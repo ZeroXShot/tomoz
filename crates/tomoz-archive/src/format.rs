@@ -1,5 +1,6 @@
 //! Archive layout: instance table and reader.
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use tomoz_codec::{DecodeOptions, ModelRegistry, Volume};
 use tomoz_dicom::{BitConvention, PixelLayout, Samples};
@@ -14,6 +15,10 @@ const MAX_METADATA: usize = 1 << 31;
 /// 4 bytes), so a larger declared size is corrupt and is refused before any
 /// allocation.
 const MAX_ZSTD_RATIO: u64 = 1 << 16;
+
+/// Largest total size of the files that [`Archive::restore_each`] rebuilds at
+/// once (a single larger file is rebuilt alone).
+const REBUILD_BATCH_BYTES: u64 = 64 << 20;
 
 /// Decompresses a zstd frame that must hold exactly `size` bytes, without
 /// trusting `size` for the allocation.
@@ -101,8 +106,11 @@ impl InstanceEntry {
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.sha256);
-        let name = self.name.as_bytes();
-        let name = &name[..name.len().min(u16::MAX as usize)];
+        // Names longer than the 16-bit length field are cut at a character
+        // boundary so that the stored name stays valid UTF-8.
+        let name = self.name.as_str();
+        let name = &name[..name.floor_char_boundary(usize::from(u16::MAX))];
+        let name = name.as_bytes();
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name);
         match &self.kind {
@@ -384,22 +392,99 @@ impl<'a> Archive<'a> {
 
     /// Restores every instance, decoding each stack once.
     ///
+    /// Every restored file is held in memory; [`Archive::restore_each`]
+    /// hands them over one at a time instead.
+    ///
     /// # Errors
     ///
     /// Codec, zstd and consistency errors, and [`Error::Digest`] if a restored
     /// file does not match its SHA-256.
     pub fn restore_all(&self, registry: &dyn ModelRegistry) -> Result<Vec<Vec<u8>>, Error> {
+        let mut files: Vec<Option<Vec<u8>>> = vec![None; self.instances.len()];
+        self.restore_each(registry, |index, data| {
+            files[index] = Some(data);
+            Ok::<(), Error>(())
+        })?;
+        files.into_iter().map(|f| f.ok_or(Error::Corrupt("instance not restored"))).collect()
+    }
+
+    /// Restores every instance and hands each file to `f` with its index,
+    /// decoding each stack once and keeping in memory at most one decoded
+    /// stack and one batch of restored files (rebuilt in parallel, at most
+    /// 64 MiB together unless a single file is larger). Stored instances come
+    /// first, then the instances of each stack in turn, so the indices are
+    /// not in order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Archive::restore_all`], and any error `f` returns (restoring
+    /// stops at the first error).
+    pub fn restore_each<E: From<Error>>(
+        &self,
+        registry: &dyn ModelRegistry,
+        mut f: impl FnMut(usize, Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut by_stack: Vec<Vec<usize>> = vec![Vec::new(); self.stacks.len()];
+        for index in 0..self.instances.len() {
+            match self.instance_slices(index) {
+                None => f(index, self.rebuild_from(index, None, &[])?)?,
+                Some((stack, _)) => by_stack.get_mut(stack).ok_or(Error::Corrupt("stack index"))?.push(index),
+            }
+        }
+        if self.stacks.is_empty() {
+            return Ok(());
+        }
         let options = self.decode_options(registry);
-        let volumes = (0..self.stacks.len())
-            .map(|i| tomoz_codec::decode(self.stack(i), &options).map_err(Error::from))
-            .collect::<Result<Vec<_>, _>>()?;
         let metadata = self.metadata()?;
-        (0..self.instances.len())
-            .map(|i| {
-                let pixels = self.instance_slices(i).map(|(s, r)| (&volumes[s], r));
-                self.rebuild_from(i, pixels, &metadata)
-            })
-            .collect()
+        let batch_len = 2 * rayon::current_num_threads();
+        for (stack, members) in by_stack.iter().enumerate() {
+            // Every stack is decoded, even one no instance refers to, so that
+            // a damaged archive is reported as such.
+            let volume = tomoz_codec::decode(self.stack(stack), &options).map_err(Error::from)?;
+            // Instances are rebuilt in parallel, a few at a time (at most
+            // `REBUILD_BATCH_BYTES` of files), and handed over in order.
+            let mut rest = members.as_slice();
+            while !rest.is_empty() {
+                let mut bytes = 0u64;
+                let n = rest
+                    .iter()
+                    .take(batch_len)
+                    .take_while(|&&i| {
+                        bytes = bytes.saturating_add(self.instances[i].size);
+                        bytes <= REBUILD_BATCH_BYTES
+                    })
+                    .count()
+                    .max(1);
+                let (batch, tail) = rest.split_at(n);
+                rest = tail;
+                let files: Vec<Result<Vec<u8>, Error>> = batch
+                    .par_iter()
+                    .map(|&index| {
+                        let pixels = self.instance_slices(index).map(|(_, range)| (&volume, range));
+                        self.rebuild_from(index, pixels, &metadata)
+                    })
+                    .collect();
+                for (&index, file) in batch.iter().zip(files) {
+                    f(index, file?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores every instance and checks its SHA-256 without keeping the
+    /// files; returns the number of bytes restored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Archive::restore_all`].
+    pub fn verify(&self, registry: &dyn ModelRegistry) -> Result<u64, Error> {
+        let mut total = 0u64;
+        self.restore_each(registry, |_, data| {
+            total += data.len() as u64;
+            Ok::<(), Error>(())
+        })?;
+        Ok(total)
     }
 
     /// Restores instance `index`, decoding only the tiles that hold its

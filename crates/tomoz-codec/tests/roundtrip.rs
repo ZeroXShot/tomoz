@@ -133,6 +133,7 @@ fn corruption_is_detected() {
             Err(
                 Error::NotTomoz
                 | Error::Corrupt(_)
+                | Error::LimitExceeded { .. }
                 | Error::Checksum(_)
                 | Error::Truncated
                 | Error::Unsupported(_)

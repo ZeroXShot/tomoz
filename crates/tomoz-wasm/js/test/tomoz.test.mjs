@@ -23,7 +23,8 @@ describe("conformance", async () => {
     test(c.name, () => {
       const volume = phantom(c);
       assert.equal(sha256(bytesOf(volume.data)), c.samples_sha256, "phantom generator differs from the Rust one");
-      const container = tomoz.encode(volume, { slab: c.slab, stripe: c.stripe, packing: c.packing });
+      const profile = c.profile ?? "balanced";
+      const container = tomoz.encode(volume, { slab: c.slab, stripe: c.stripe, packing: c.packing, profile });
       assert.equal(sha256(container), c.container_sha256, "the WebAssembly build encodes differently from native");
       assert.equal(container.byteLength, c.container_bytes);
 
@@ -41,8 +42,9 @@ describe("conformance", async () => {
 
       const info = tomoz.info(container);
       assert.equal(info.sha256, c.samples_sha256);
-      assert.equal(info.model2d, doc.model_2d);
-      assert.equal(info.model3d, doc.model_3d);
+      const models = doc.profiles?.[profile] ?? { model_2d: doc.model_2d, model_3d: doc.model_3d };
+      assert.equal(info.model2d, models.model_2d);
+      assert.equal(info.model3d, models.model_3d);
     });
   }
 });

@@ -2,3 +2,10 @@
 # support it). The SIMD kernel computes the same integers as the scalar one.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
+
+# Arm builds align loops to 32 bytes, as LLVM does when it tunes for Neoverse
+# cores. Without it the hot loops of the network kernels land at offsets that
+# depend on unrelated code, and coding speed moves by about 1 % from one
+# build to the next. The instructions, and the output, are the same.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "llvm-args=-align-loops=32"]

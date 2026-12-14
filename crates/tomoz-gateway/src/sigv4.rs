@@ -35,6 +35,9 @@ pub enum AuthError {
     /// The payload does not match its declared hash or checksum.
     #[error("payload does not match: {0}")]
     Payload(&'static str),
+    /// The request names a checksum algorithm the gateway cannot verify.
+    #[error("unsupported checksum algorithm {0}")]
+    UnsupportedChecksum(String),
 }
 
 /// Access keys and their secrets.
@@ -352,6 +355,25 @@ pub fn payload_owned(
     verified: Option<&Verified>,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>, AuthError> {
+    payload_checked(body, mode, verified, headers, true)
+}
+
+/// As [`payload_owned`]; `body_checksums` says whether `x-amz-checksum-*`
+/// headers describe the body (false for CompleteMultipartUpload, where they
+/// describe the assembled object). Checksums in an `aws-chunked` trailer
+/// always describe the body. `aws-chunked` data is decoded in place, without
+/// a second copy of the body.
+///
+/// # Errors
+///
+/// As [`payload`].
+pub fn payload_checked(
+    body: Vec<u8>,
+    mode: &Payload,
+    verified: Option<&Verified>,
+    headers: &[(String, String)],
+    body_checksums: bool,
+) -> Result<Vec<u8>, AuthError> {
     let data = match mode {
         Payload::Hashed(h) => {
             if !same(&sha256_hex(&body), h) {
@@ -360,10 +382,12 @@ pub fn payload_owned(
             body
         }
         Payload::Unsigned => body,
-        Payload::SignedChunks { trailer } => dechunk(&body, verified, *trailer, headers)?,
-        Payload::UnsignedChunks => dechunk(&body, None, true, headers)?,
+        Payload::SignedChunks { trailer } => dechunk(body, verified, *trailer, headers)?,
+        Payload::UnsignedChunks => dechunk(body, None, true, headers)?,
     };
-    check_checksums(&data, headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
+    if body_checksums {
+        check_checksums(&data, headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
+    }
     Ok(data)
 }
 
@@ -385,14 +409,23 @@ pub fn payload(
     payload_owned(body.to_vec(), mode, verified, headers)
 }
 
+/// Checks the `x-amz-checksum-<algorithm>` fields among `fields` against
+/// `data`. Every algorithm S3 defines is supported; a field naming another
+/// one is refused rather than ignored, so a client is never told its data
+/// was checked when it was not.
 fn check_checksums<'a>(data: &[u8], fields: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), AuthError> {
     use base64_lite::encode;
     for (name, value) in fields {
-        let expected = match name {
-            "x-amz-checksum-crc32" => encode(&crc32fast::hash(data).to_be_bytes()),
-            "x-amz-checksum-crc32c" => encode(&crc32c::crc32c(data).to_be_bytes()),
-            "x-amz-checksum-sha256" => encode(&Sha256::digest(data)),
-            _ => continue,
+        let Some(algorithm) = name.strip_prefix("x-amz-checksum-") else { continue };
+        let expected = match algorithm {
+            "crc32" => encode(&crc32fast::hash(data).to_be_bytes()),
+            "crc32c" => encode(&crc32c::crc32c(data).to_be_bytes()),
+            "crc64nvme" => encode(&crate::checksum::crc64nvme(data).to_be_bytes()),
+            "sha1" => encode(&crate::checksum::sha1(data)),
+            "sha256" => encode(&Sha256::digest(data)),
+            // Fields about checksums that are not checksums themselves.
+            "algorithm" | "type" | "mode" => continue,
+            _ => return Err(AuthError::UnsupportedChecksum(algorithm.to_owned())),
         };
         if expected != value.trim() {
             return Err(AuthError::Payload("checksum does not match"));
@@ -401,20 +434,22 @@ fn check_checksums<'a>(data: &[u8], fields: impl Iterator<Item = (&'a str, &'a s
     Ok(())
 }
 
-/// Decodes `aws-chunked` data, verifying chunk signatures when `verified` is
-/// given and trailing checksums when present.
+/// Decodes `aws-chunked` data in place, verifying chunk signatures when
+/// `verified` is given and trailing checksums when present. The decoded data
+/// is moved to the front of the buffer: it never overtakes the framing being
+/// read, as every chunk is preceded by its header.
 fn dechunk(
-    body: &[u8],
+    mut body: Vec<u8>,
     verified: Option<&Verified>,
     trailer: bool,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>, AuthError> {
     let bad = AuthError::Payload;
-    let mut out = Vec::with_capacity(body.len());
+    let mut out_len = 0;
     let mut pos = 0;
     let mut previous = verified.map(|v| v.seed.clone());
     loop {
-        let line_end = find_crlf(body, pos).ok_or(bad("chunk header"))?;
+        let line_end = find_crlf(&body, pos).ok_or(bad("chunk header"))?;
         let line = std::str::from_utf8(&body[pos..line_end]).map_err(|_| bad("chunk header"))?;
         let (size_hex, ext) = line.split_once(';').unwrap_or((line, ""));
         let size = usize::from_str_radix(size_hex.trim(), 16).map_err(|_| bad("chunk size"))?;
@@ -435,7 +470,9 @@ fn dechunk(
             }
             *prev = expected;
         }
-        out.extend_from_slice(chunk);
+        // `out_len <= pos < start`: the copy moves data towards the front.
+        body.copy_within(start..end, out_len);
+        out_len += size;
         if size == 0 {
             pos = start;
             break;
@@ -450,7 +487,7 @@ fn dechunk(
         let mut canonical = String::new();
         let mut saw_trailer_sig = false;
         loop {
-            let line_end = find_crlf(body, pos).ok_or(bad("trailer"))?;
+            let line_end = find_crlf(&body, pos).ok_or(bad("trailer"))?;
             let line = std::str::from_utf8(&body[pos..line_end]).map_err(|_| bad("trailer"))?;
             pos = line_end + 2;
             if line.is_empty() {
@@ -479,7 +516,7 @@ fn dechunk(
         if verified.is_some() && !saw_trailer_sig {
             return Err(bad("trailer signature missing"));
         }
-        check_checksums(&out, fields.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
+        check_checksums(&body[..out_len], fields.iter().map(|(n, v)| (n.as_str(), v.as_str())))?;
     } else if body.get(pos..pos + 2) == Some(b"\r\n") {
         pos += 2;
     }
@@ -488,11 +525,12 @@ fn dechunk(
     }
     if let Some(len) =
         headers.iter().find(|(n, _)| n == "x-amz-decoded-content-length").and_then(|(_, v)| v.parse::<usize>().ok())
-        && len != out.len()
+        && len != out_len
     {
         return Err(bad("decoded length differs from x-amz-decoded-content-length"));
     }
-    Ok(out)
+    body.truncate(out_len);
+    Ok(body)
 }
 
 fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
@@ -500,7 +538,7 @@ fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Standard base64 encoding, for checksum headers.
-mod base64_lite {
+pub(crate) mod base64_lite {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(data: &[u8]) -> String {
@@ -593,6 +631,56 @@ mod tests {
         let mut tampered = body.clone();
         tampered[100] = b'b';
         assert!(payload(&tampered, &v.payload, Some(&v), &headers).is_err());
+    }
+
+    #[test]
+    fn every_s3_checksum_algorithm_is_checked() {
+        let data = b"hello world";
+        let header = |name: &str, value: String| vec![(format!("x-amz-checksum-{name}"), value)];
+        let ok = [
+            ("crc32", base64_lite::encode(&crc32fast::hash(data).to_be_bytes())),
+            ("crc32c", base64_lite::encode(&crc32c::crc32c(data).to_be_bytes())),
+            ("crc64nvme", "jSnVw/bqjr4=".to_owned()),
+            ("sha1", base64_lite::encode(&crate::checksum::sha1(data))),
+            ("sha256", base64_lite::encode(&Sha256::digest(data))),
+        ];
+        for (name, value) in ok {
+            assert_eq!(payload(data, &Payload::Unsigned, None, &header(name, value)).unwrap(), data, "{name}");
+            let wrong = payload(data, &Payload::Unsigned, None, &header(name, "AAAAAAAAAAA=".to_owned()));
+            assert!(matches!(wrong, Err(AuthError::Payload(_))), "{name}");
+        }
+        // An algorithm the gateway does not know is refused, not ignored.
+        let unknown = payload(data, &Payload::Unsigned, None, &header("xxhash3", "AAAA".to_owned()));
+        assert!(matches!(unknown, Err(AuthError::UnsupportedChecksum(a)) if a == "xxhash3"));
+        // Fields about checksums are not checksums.
+        let meta = [("x-amz-checksum-algorithm".to_owned(), "CRC32".to_owned())];
+        assert!(payload(data, &Payload::Unsigned, None, &meta).is_ok());
+        // On CompleteMultipartUpload the headers describe the object, not the body.
+        let object = header("crc32", "x0sZ6w==-3".to_owned());
+        assert!(payload_checked(data.to_vec(), &Payload::Unsigned, None, &object, false).is_ok());
+        assert!(payload_checked(data.to_vec(), &Payload::Unsigned, None, &object, true).is_err());
+    }
+
+    #[test]
+    fn chunks_decode_in_place_like_a_copy() {
+        // Many chunk sizes, including empty and one-byte chunks.
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 253) as u8).collect();
+        for sizes in [&[1usize, 2, 3][..], &[4096], &[7, 0x10, 1000, 1], &[5000]] {
+            let mut body = Vec::new();
+            let (mut at, mut k) = (0, 0);
+            while at < data.len() {
+                let n = sizes[k % sizes.len()].min(data.len() - at);
+                body.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                body.extend_from_slice(&data[at..at + n]);
+                body.extend_from_slice(b"\r\n");
+                at += n;
+                k += 1;
+            }
+            let crc = base64_lite::encode(&crc32c::crc32c(&data).to_be_bytes());
+            body.extend_from_slice(format!("0\r\nx-amz-checksum-crc32c:{crc}\r\n\r\n").as_bytes());
+            let headers = vec![("x-amz-decoded-content-length".to_owned(), data.len().to_string())];
+            assert_eq!(payload(&body, &Payload::UnsignedChunks, None, &headers).unwrap(), data, "{sizes:?}");
+        }
     }
 
     #[test]

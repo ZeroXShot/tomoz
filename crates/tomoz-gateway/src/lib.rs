@@ -14,6 +14,7 @@
 //! supported API.
 
 pub mod cache;
+pub mod checksum;
 pub mod config;
 pub mod metrics;
 pub mod s3;
@@ -37,7 +38,7 @@ pub enum StartError {
     Credentials(std::io::Error),
     /// The store could not be opened.
     #[error("store: {0}")]
-    Store(#[from] store::StoreError),
+    Store(store::StoreError),
     /// The listener could not be bound.
     #[error("listening on {addr}: {source}")]
     Bind {
@@ -46,6 +47,14 @@ pub enum StartError {
         /// Cause.
         source: std::io::Error,
     },
+}
+
+// Not `#[from]`: the message already includes the store error, and a
+// `source` would make `{:#}` print it twice.
+impl From<store::StoreError> for StartError {
+    fn from(e: store::StoreError) -> Self {
+        StartError::Store(e)
+    }
 }
 
 /// Runs the gateway until `shutdown` resolves.
@@ -71,12 +80,15 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
         cache_bytes: config.cache.max_bytes,
     };
     let max_object_bytes = config.limits.max_object_bytes;
+    let max_samples = config.limits.max_samples;
     let s = Arc::new(
         tokio::task::spawn_blocking({
             let metrics = metrics.clone();
             move || {
                 Ok::<_, store::StoreError>(
-                    store::Store::open(&options, models, metrics)?.with_max_object_bytes(max_object_bytes),
+                    store::Store::open(&options, models, metrics)?
+                        .with_max_object_bytes(max_object_bytes)
+                        .with_max_samples(max_samples),
                 )
             }
         })

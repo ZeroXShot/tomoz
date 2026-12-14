@@ -45,7 +45,13 @@ const KNOWN_FLAGS: u16 = FLAG_PACKED | FLAG_METADATA;
 /// Upper bound on the samples of a volume the decoder accepts by default
 /// (1 Gi samples, 2 GiB as 16-bit samples), bounding the memory a crafted
 /// header can make it allocate.
-pub(crate) const DEFAULT_MAX_SAMPLES: u64 = 1 << 30;
+pub const DEFAULT_MAX_SAMPLES: u64 = 1 << 30;
+
+/// Limit for files the caller trusts, such as local files named on a command
+/// line or archives written by the same service (16 Gi samples, 32 GiB as
+/// 16-bit samples): the default of Tomoz 0.1 and 0.2, which therefore
+/// decodes every container those versions wrote.
+pub const TRUSTED_MAX_SAMPLES: u64 = 1 << 34;
 
 /// Entry of the tile table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +173,8 @@ impl Header {
     /// # Errors
     ///
     /// [`Error::NotTomoz`] if the magic is missing, [`Error::Unsupported`] for
-    /// newer format versions, [`Error::Corrupt`] for inconsistent headers.
+    /// newer format versions, [`Error::Corrupt`] for inconsistent headers,
+    /// [`Error::LimitExceeded`] for volumes of more than `max_samples` samples.
     pub fn parse(bytes: &[u8], max_samples: u64) -> Result<Self, Error> {
         if bytes.len() < 4 || bytes[..4] != MAGIC {
             return Err(Error::NotTomoz);
@@ -199,8 +206,11 @@ impl Header {
         let variable = r.u32()? as usize;
         // Three u32 can overflow even a u64.
         let samples = u64::from(depth).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(u64::from(width)));
-        if depth == 0 || height == 0 || width == 0 || samples.is_none_or(|n| n > max_samples) {
+        let Some(samples) = samples.filter(|_| depth != 0 && height != 0 && width != 0) else {
             return Err(Error::Corrupt("volume dimensions"));
+        };
+        if samples > max_samples {
+            return Err(Error::LimitExceeded { samples, limit: max_samples });
         }
         if bits == 0 || bits > crate::MAX_BITS || slab == 0 || stripe == 0 {
             return Err(Error::Corrupt("sample format or tiling"));

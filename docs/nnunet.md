@@ -26,8 +26,9 @@ nnUNetv2_plan_and_preprocess  ──▶  nnUNet_preprocessed (.b2nd / Blosc2, fl
                                    nnUNetv2_train (batchgeneratorsv2 → GPU)
 ```
 
-- **What you gain:** 35–45 % smaller `nnUNet_raw` datasets than `.nii.gz`
-  (40–65 % smaller than raw DICOM), much faster dataset transfers to cloud GPU
+- **What you gain:** `nnUNet_raw` datasets about 44 % smaller than `.nii.gz`
+  (on the 27 CT, MR and PET test volumes of the TZ1 evaluation, against
+  gzip: 44 % on average, 25–58 % per volume), much faster dataset transfers to cloud GPU
   instances, multithreaded encoding, and automatic SHA-256 verification before
   preprocessing.
 - **What stays untouched:** `nnUNet_preprocessed` `.b2nd` caches and
@@ -48,7 +49,10 @@ python -m tomoz.nnunet install
 `nnunetv2/imageio/` directory so nnU-Net v2's class discovery finds `TomozIO`
 automatically whenever a dataset specifies
 `"overwrite_image_reader_writer": "TomozIO"`. Run
-`python -m tomoz.nnunet uninstall` to remove it.
+`python -m tomoz.nnunet uninstall` to remove it. The shim belongs to that
+installation of nnunetv2: reinstalling or upgrading nnunetv2 removes it (run
+`install` again), and in a read-only environment run `install` when building
+it.
 
 ### 2. Convert an `nnUNet_raw` dataset to `.tmz`
 
@@ -124,9 +128,11 @@ io.write_seg(seg, "pred.tmz", props)      # or "pred.nii.gz"
 
 - **8- and 16-bit integer volumes only:** Tomoz is lossless for `uint8`,
   `int8`, `uint16` and `int16` NIfTI-1 (`n+1`) files (the native output of
-  `dcm2niix` and label maps). If a dataset contains `float32`/`float64`
-  `.nii.gz` volumes, `convert` reports them and exits with status `2` instead
-  of creating a mixed-format dataset.
+  `dcm2niix` and label maps). `convert` checks the headers of every file
+  first: if any holds other voxels (`float32`, `float64`, `int32`, …) or has
+  an inconsistent header, it lists them with the reason and exits with status
+  `2` without writing anything (`UnsupportedDatasetError` from Python), since
+  nnU-Net cannot use a dataset with mixed formats.
 - **Intensity scaling (`scl_slope` / `scl_inter`):** preserved verbatim in the
   embedded header; `TomozIO.read_images` applies non-identity scaling and
   returns `float32` (matching `SimpleITKIO` and `NibabelIO`), while `read_seg`

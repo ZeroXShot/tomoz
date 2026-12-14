@@ -7,6 +7,68 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- Codec: 0.3.0 lowered the default sample limit of every decoder from 2³⁴ to
+  2³⁰, so the CLI, the DICOM archiver and the gateway could no longer decode
+  volumes of more than 2³⁰ samples that they had just encoded (and that 0.2
+  decodes). The library default stays 2³⁰ for untrusted input; the CLI
+  (`--max-samples`) and the gateway (`limits.max_samples`) use 2³⁴ again
+  (`TRUSTED_MAX_SAMPLES`). A volume over the limit is now reported as
+  `Error::LimitExceeded` ("exceeds the decoder limit"), not as a corrupt
+  container.
+- Gateway: when `index.sqlite` was missing (or empty) at startup, every stored
+  object and archive was deleted as an orphan. The gateway now refuses to
+  start and deletes nothing when the index refers to none of the files
+  present.
+- Gateway: an `x-amz-checksum-*` value of an unsupported algorithm was
+  silently ignored. `crc64nvme` and `sha1` are now verified like `crc32`,
+  `crc32c` and `sha256`, and any other algorithm is refused with
+  `400 InvalidRequest`.
+- `tomoz-nnunet convert`: a dataset with unsupported voxels (int32 as well as
+  floating point) was partly converted and reported as "floating-point". All
+  headers are now checked first, every file that cannot be converted is
+  listed with its reason, and nothing is written (`UnsupportedDatasetError`).
+- `tomoz.nifti`: a header whose `bitpix` contradicts its `datatype` is
+  rejected.
+- `tomoz dicom unpack`: the path given to a duplicate name
+  (`instance-NNNNNN-<name>`) could itself be the name of another instance,
+  which was then overwritten; every instance now gets a distinct path.
+  Instance names longer than 64 KiB are cut on a character boundary; they
+  could be cut inside a multi-byte character, which came back as U+FFFD.
+
+### Changed
+
+- Gateway: request bodies share a memory budget
+  (`limits.max_request_buffer_bytes`, 8 GiB); a request waits for its
+  declared length to be available before its body is read. Compaction frees
+  the raw objects once packed and verifies the archive one stack and a few
+  objects at a time, instead of holding the raw objects and a restored copy of
+  all of them together (peak memory 28 % lower than 0.3.0, 71 % lower than
+  0.2, on a 200-slice 512×512 series).
+- `tomoz dicom unpack` and `verify`, and the verification of `dicom pack`,
+  hold one decoded stack and a few restored files at a time
+  (`Archive::restore_each`, `Archive::verify`), and rebuild the files of a
+  stack in parallel: on three 200-slice 512×512 CT series, `verify` and
+  `unpack` use 73 % less memory and run 8–9 % faster than in 0.3.0, and
+  `pack` uses half the memory.
+- Builds for Arm align loops to 32 bytes (`.cargo/config.toml`), so that the
+  speed of the network kernels no longer moves by about 1 % with the
+  placement of unrelated code. The binary is 1.7 % larger.
+- The worker thread pools of the codec are created once per thread count and
+  reused, instead of once per call.
+- Gateway health checks reuse a success for one second.
+- Lab: `train` selects the checkpoint and estimates the priors on one half of
+  the held-out samples and reports the validation figure on the other half.
+  `tomoz-lab profiles` writes `eval/tz1/profiles.csv`, which reproduces the
+  TCIA figures of every profile byte for byte.
+
+### Added
+
+- Conformance cases and golden prediction vectors for the `fast` and `max`
+  profiles, and kernel tests at the widths and batch sizes of the shipped
+  networks (up to 256 units, batches across the 64-sample tile).
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
@@ -17,8 +79,9 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
   (`compaction.profile`), Python (`profile=` on `encode`, `pack_dicom`,
   `builtin_models`) and WebAssembly/JS (`tomoz_encode_with_profile`,
   `encode(..., { profile })`). All profiles write standard `TMZ1` v1
-  containers decoded automatically by every decoder; `balanced` remains the
-  default and stays 100 % bit-identical to v0.1/v0.2.
+  containers decoded automatically by every decoder since 0.3 (0.1 and 0.2
+  ship only the `balanced` models, so they read only `balanced` containers);
+  `balanced` remains the default and stays 100 % bit-identical to v0.1/v0.2.
 - First-class nnU-Net v2 integration (`tomoz.nifti`, `tomoz.nnunet`,
   `tomoz-nnunet` CLI, `docs/nnunet.md`, `examples/nnunet/`): byte-exact
   NIfTI-1 bridge interoperable with the Rust CLI's `b"nifti1\0\0"` metadata

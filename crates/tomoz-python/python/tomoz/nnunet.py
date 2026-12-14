@@ -8,8 +8,9 @@ Recommended two-tier architecture for nnU-Net v2 workflows:
                                                                     |
                                                       nnUNetv2_train (batchgeneratorsv2 -> GPU)
 
-Tomoz replaces bulky `.nii.gz` files in ``nnUNet_raw`` (typically 35-45 % smaller
-for 16-bit CT/MR/PET with built-in SHA-256 verification and preserved NIfTI-1
+Tomoz replaces bulky `.nii.gz` files in ``nnUNet_raw`` (on the 27 CT, MR and
+PET test volumes of the TZ1 evaluation, 44 % smaller than gzip on average,
+25-58 % per volume, with built-in SHA-256 verification and preserved NIfTI-1
 spatial headers), while nnU-Net v2 keeps Blosc2 ``.b2nd`` for fast random 3-D
 patch reading in ``float32`` during GPU training.
 
@@ -40,6 +41,7 @@ from .nifti import (
     header_from_metadata,
     parse_header,
     read_nifti,
+    read_nifti_header,
     write_nifti,
 )
 
@@ -183,11 +185,26 @@ class TomozIO(_BaseReaderWriter):
             out_path.write_bytes(encoded)
 
 
+class UnsupportedDatasetError(ValueError):
+    """Some NIfTI files of a dataset cannot be converted (their voxels are not
+    8- or 16-bit integers, or their header is invalid). Nothing was written:
+    nnU-Net reads a dataset in a single file format, so a partial conversion
+    would not be usable."""
+
+    def __init__(self, problems: list[tuple[str, str]]):
+        self.problems = problems
+        shown = "; ".join(f"{name}: {why}" for name, why in problems[:5])
+        more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+        super().__init__(f"{len(problems)} NIfTI file(s) cannot be converted, nothing was written: {shown}{more}")
+
+
 @dataclass
 class ConversionReport:
     """Summary of converting an `nnUNet_raw` dataset directory to `.tmz`."""
 
     converted: int = 0
+    #: Kept for compatibility; always empty, since a file that cannot be
+    #: converted aborts the conversion (:class:`UnsupportedDatasetError`).
     skipped_float: list[str] = field(default_factory=list)
     copied_other: int = 0
     input_bytes: int = 0
@@ -223,9 +240,12 @@ def convert_raw_dataset(
     """Converts an `nnUNet_raw/DatasetXXX` folder from `.nii`/`.nii.gz` to `.tmz`.
 
     Every converted image and label is decoded and compared against the source
-    voxels when ``verify=True``. If any file uses floating-point voxels
-    (unsupported by Tomoz), conversion aborts unless the caller removes or
-    re-quantises those files first, preventing mixed-format datasets.
+    voxels when ``verify=True``. The headers of all NIfTI files are checked
+    before anything is written: if any file cannot be converted (voxels that
+    are not 8- or 16-bit integers, such as float32 or int32, or an invalid
+    header), :class:`UnsupportedDatasetError` lists them and the destination
+    is left untouched, since nnU-Net cannot use a dataset with mixed formats.
+    Re-quantise or remove those files first.
     """
     src = Path(src_dir)
     dst = Path(dst_dir)
@@ -233,10 +253,24 @@ def convert_raw_dataset(
         raise FileNotFoundError(f"source dataset directory does not exist: {src}")
     if dst.exists() and any(dst.iterdir()) and not overwrite:
         raise FileExistsError(f"destination directory is not empty: {dst} (pass overwrite=True to replace)")
-    dst.mkdir(parents=True, exist_ok=True)
 
     report = ConversionReport()
     subdirs = ("imagesTr", "imagesTs", "labelsTr", "labelsTs")
+
+    problems: list[tuple[str, str]] = []
+    for sub in subdirs:
+        sub_src = src / sub
+        if not sub_src.is_dir():
+            continue
+        for path in sorted(sub_src.iterdir()):
+            if path.is_file() and _strip_nifti_suffix(path.name) is not None:
+                try:
+                    read_nifti_header(path)
+                except (TypeError, ValueError, OSError) as e:
+                    problems.append((str(path.relative_to(src)), str(e).removeprefix(f"{path}: ")))
+    if problems:
+        raise UnsupportedDatasetError(problems)
+    dst.mkdir(parents=True, exist_ok=True)
 
     for sub in subdirs:
         sub_src = src / sub
@@ -252,11 +286,7 @@ def convert_raw_dataset(
                 shutil.copy2(path, sub_dst / path.name)
                 report.copied_other += 1
                 continue
-            try:
-                arr, hdr = read_nifti(path)
-            except TypeError:
-                report.skipped_float.append(str(path.relative_to(src)))
-                continue
+            arr, hdr = read_nifti(path)
             out_file = sub_dst / f"{stem}.tmz"
             encoded = _tomoz.encode(
                 arr,
@@ -283,9 +313,8 @@ def convert_raw_dataset(
     ds_json_src = src / "dataset.json"
     if ds_json_src.is_file():
         meta = json.loads(ds_json_src.read_text(encoding="utf-8"))
-        if not report.skipped_float:
-            meta["file_ending"] = ".tmz"
-            meta["overwrite_image_reader_writer"] = "TomozIO"
+        meta["file_ending"] = ".tmz"
+        meta["overwrite_image_reader_writer"] = "TomozIO"
         (dst / "dataset.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     return report
@@ -307,7 +336,15 @@ def verify_raw_dataset(dataset_dir: str | Path, *, models: Any = None, threads: 
 
 
 def install_reader(imageio_dir: str | Path | None = None) -> Path:
-    """Registers ``TomozIO`` inside nnU-Net v2's ``imageio`` package."""
+    """Registers ``TomozIO`` inside nnU-Net v2's ``imageio`` package.
+
+    nnU-Net v2 looks up the class named by ``overwrite_image_reader_writer``
+    only among the modules of ``nnunetv2.imageio``, so a four-line shim is
+    written there. It belongs to that installation of nnunetv2: reinstalling
+    or upgrading nnunetv2 removes it (run ``install`` again), and the
+    directory must be writable (in a read-only image, run ``install`` when
+    building the image).
+    """
     if imageio_dir is None:
         try:
             import nnunetv2.imageio as _imageio
@@ -322,7 +359,13 @@ def install_reader(imageio_dir: str | Path | None = None) -> Path:
     if not target_dir.is_dir():
         raise FileNotFoundError(f"nnunetv2 imageio directory not found: {target_dir}")
     shim = target_dir / _SHIM_FILENAME
-    shim.write_text(_SHIM_CONTENT, encoding="utf-8")
+    try:
+        shim.write_text(_SHIM_CONTENT, encoding="utf-8")
+    except PermissionError as exc:
+        raise PermissionError(
+            f"cannot write {shim}: the nnunetv2 installation is read-only; run "
+            "`python -m tomoz.nnunet install` with write access to it (e.g. when building the image)"
+        ) from exc
     return shim
 
 
@@ -383,28 +426,27 @@ def main(argv: list[str] | None = None) -> int:
         print("Removed TomozIO shim." if removed else "TomozIO shim was not installed.")
         return 0
     if args.command == "convert":
-        rep = convert_raw_dataset(
-            args.src,
-            args.out,
-            verify=not args.no_verify,
-            slab=args.slab,
-            stripe=args.stripe,
-            profile=args.profile,
-            threads=args.threads,
-            overwrite=args.overwrite,
-        )
+        try:
+            rep = convert_raw_dataset(
+                args.src,
+                args.out,
+                verify=not args.no_verify,
+                slab=args.slab,
+                stripe=args.stripe,
+                profile=args.profile,
+                threads=args.threads,
+                overwrite=args.overwrite,
+            )
+        except UnsupportedDatasetError as e:
+            print(f"error: {e}", file=sys.stderr)
+            for name, why in e.problems:
+                print(f"  {name}: {why}", file=sys.stderr)
+            return 2
         print(
             f"Converted {rep.converted} volumes: "
             f"{rep.input_bytes / 1e6:.2f} MB -> {rep.output_bytes / 1e6:.2f} MB "
             f"({rep.saving_percent:+.1f}% vs source)"
         )
-        if rep.skipped_float:
-            print(
-                f"WARNING: skipped {len(rep.skipped_float)} floating-point NIfTI files "
-                f"(Tomoz requires 8/16-bit integer volumes): {', '.join(rep.skipped_float[:5])}",
-                file=sys.stderr,
-            )
-            return 2
         return 0
     if args.command == "verify":
         n = verify_raw_dataset(args.dataset, threads=args.threads)

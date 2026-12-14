@@ -124,6 +124,18 @@ fn pack_and_restore(files: &[(String, Vec<u8>)]) -> (Vec<u8>, tomoz_archive::Pac
         assert_eq!(back, original, "{name}");
         assert_eq!(&archive.restore(i, models()).unwrap(), original, "{name} alone");
     }
+    let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+    assert_eq!(archive.verify(models()).unwrap(), total);
+    let mut seen = vec![false; files.len()];
+    archive
+        .restore_each(models(), |i, data| {
+            assert!(!seen[i], "instance {i} restored twice");
+            seen[i] = true;
+            assert_eq!(data, files[i].1, "{} streamed", files[i].0);
+            Ok::<(), tomoz_archive::Error>(())
+        })
+        .unwrap();
+    assert!(seen.iter().all(|&s| s), "every instance is streamed");
     (bytes, report)
 }
 
@@ -243,4 +255,23 @@ fn empty_input() {
     let (bytes, report) = pack_and_restore(&[]);
     assert_eq!(report.instances, 0);
     assert_eq!(Archive::open(&bytes).unwrap().instances().len(), 0);
+}
+
+#[test]
+fn long_series_stream_in_order_across_rebuild_batches() {
+    // More slices than any batch of parallel rebuilds, so that several
+    // batches follow one another within one stack.
+    let files: Vec<(String, Vec<u8>)> =
+        (0..300).map(|i| (format!("s/{i:03}.dcm"), ct_slice("1.9.9", i, i as f64, 1, false))).collect();
+    let (bytes, _) = pack_and_restore(&files);
+    let archive = Archive::open(&bytes).unwrap();
+    // Within a stack, files arrive in slice order; an error from the
+    // callback stops restoring at once.
+    let mut order = Vec::new();
+    let stopped = archive.restore_each(models(), |i, _| {
+        order.push(i);
+        if order.len() == 37 { Err(tomoz_archive::Error::Corrupt("stop")) } else { Ok(()) }
+    });
+    assert!(matches!(stopped, Err(tomoz_archive::Error::Corrupt("stop"))), "{stopped:?}");
+    assert_eq!(order, (0..37).collect::<Vec<_>>());
 }

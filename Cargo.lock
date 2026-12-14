@@ -1490,6 +1490,7 @@ version = "0.3.0"
 dependencies = [
  "crc32c",
  "proptest",
+ "rayon",
  "sha2",
  "thiserror",
  "tomoz-codec",

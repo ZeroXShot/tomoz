@@ -192,3 +192,35 @@ def test_install_and_uninstall_reader_shim(tmp_path: Path):
 def test_non_nifti_metadata_rejected():
     with pytest.raises(ValueError, match="NIfTI-1"):
         header_from_metadata(b"not-nifti")
+
+
+def test_convert_refuses_unsupported_datatypes_before_writing(tmp_path: Path):
+    import struct
+
+    from tomoz.nnunet import UnsupportedDatasetError
+
+    src = tmp_path / "Dataset002_Raw"
+    dst = tmp_path / "Dataset002_TMZ"
+    (src / "imagesTr").mkdir(parents=True)
+    good = _sample_volume(seed=3, shape=(4, 8, 8), dtype=np.int16)
+    raw_hdr, _ = build_header(good.shape, good.dtype)
+    write_nifti(src / "imagesTr" / "case01_0000.nii.gz", good, parse_header(raw_hdr))
+    # An int32 image (NIfTI datatype 8): not a float, and not supported either.
+    hdr32 = bytearray(raw_hdr)
+    struct.pack_into("<2h", hdr32, 70, 8, 32)
+    voxels = np.arange(4 * 8 * 8, dtype="<i4").tobytes()
+    (src / "imagesTr" / "case02_0000.nii").write_bytes(bytes(hdr32) + voxels)
+    (src / "dataset.json").write_text(json.dumps({"file_ending": ".nii.gz"}), encoding="utf-8")
+
+    with pytest.raises(UnsupportedDatasetError) as err:
+        convert_raw_dataset(src, dst)
+    assert [name for name, _ in err.value.problems] == ["imagesTr/case02_0000.nii"]
+    assert "int32" in str(err.value)
+    assert not dst.exists(), "nothing is written when a file cannot be converted"
+
+    # A header whose bitpix contradicts its datatype is reported too.
+    bad = bytearray(raw_hdr)
+    struct.pack_into("<2h", bad, 70, 4, 8)
+    (src / "imagesTr" / "case02_0000.nii").write_bytes(bytes(bad) + good.tobytes())
+    with pytest.raises(UnsupportedDatasetError, match="bitpix 8 does not match int16"):
+        convert_raw_dataset(src, dst)

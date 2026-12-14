@@ -777,6 +777,7 @@ name = "tomoz-archive"
 version = "0.3.0"
 dependencies = [
  "crc32c",
+ "rayon",
  "sha2",
  "thiserror",
  "tomoz-codec",

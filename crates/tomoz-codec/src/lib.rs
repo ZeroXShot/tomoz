@@ -35,7 +35,7 @@ mod residual;
 mod tile;
 mod volume;
 
-pub use container::Header;
+pub use container::{DEFAULT_MAX_SAMPLES, Header, TRUSTED_MAX_SAMPLES};
 pub use model::{
     FLAT_CONTEXTS, INPUTS_2D, INPUTS_3D, Model, ModelId, ModelKind, ModelRegistry, ModelSet, OUTPUTS, Priors, Profile,
     SIGN_CONTEXTS, TOKEN_CONTEXTS, TOKENS,
@@ -77,6 +77,19 @@ pub enum Error {
     /// Memory for the decoded samples cannot be allocated.
     #[error("cannot allocate {0} samples")]
     TooLarge(usize),
+    /// The volume is larger than [`DecodeOptions::max_samples`] allows. The
+    /// container may be valid: raise the limit to decode it if the file is
+    /// trusted and the memory is available.
+    #[error(
+        "volume of {samples} samples exceeds the decoder limit of {limit} samples \
+         (raise max_samples to decode it)"
+    )]
+    LimitExceeded {
+        /// Samples of the volume.
+        samples: u64,
+        /// The limit in force.
+        limit: u64,
+    },
 }
 
 /// Encoder settings. None of them affects the decoded samples; the tiling
@@ -114,10 +127,13 @@ impl EncodeOptions {
 pub struct DecodeOptions<'a> {
     /// Where models named by the container are looked up.
     pub registry: &'a dyn ModelRegistry,
-    /// Largest volume, in samples, the decoder accepts (default 2³⁰). The
-    /// samples are held as 16-bit integers, so callers decoding untrusted
-    /// containers should set a limit that fits their memory: a few bytes of
-    /// container can describe a large constant volume.
+    /// Largest volume, in samples, the decoder accepts (default
+    /// [`DEFAULT_MAX_SAMPLES`], 2³⁰). The samples are held as 16-bit
+    /// integers, so callers decoding untrusted containers should set a limit
+    /// that fits their memory: a few bytes of container can describe a large
+    /// constant volume. Callers decoding files they trust can raise it, up to
+    /// [`TRUSTED_MAX_SAMPLES`] (the default of Tomoz 0.1 and 0.2); a larger
+    /// volume is refused with [`Error::LimitExceeded`].
     pub max_samples: u64,
     /// Check the SHA-256 of the decoded samples (the per-tile checksums are
     /// always checked).
@@ -130,7 +146,7 @@ impl<'a> DecodeOptions<'a> {
     /// Default limits with the given model registry.
     #[must_use]
     pub fn with_registry(registry: &'a dyn ModelRegistry) -> Self {
-        Self { registry, max_samples: container::DEFAULT_MAX_SAMPLES, verify_sha256: true, threads: None }
+        Self { registry, max_samples: DEFAULT_MAX_SAMPLES, verify_sha256: true, threads: None }
     }
 }
 
@@ -220,6 +236,32 @@ fn crc_of_tile_samples<S: Sample>(samples: &[S], vol_height: usize, vol_width: u
     crc
 }
 
+/// A thread pool of `threads` workers, built once per size and then reused:
+/// building a pool spawns its threads, which costs more than coding a small
+/// volume. `None` if the pool cannot be built (the caller then runs on the
+/// calling thread). At most a few sizes are kept; others get a fresh pool.
+#[cfg(feature = "parallel")]
+fn thread_pool(threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    /// Pools by number of threads.
+    type Pools = Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>>;
+    const KEPT: usize = 8;
+    static POOLS: OnceLock<Pools> = OnceLock::new();
+    let pools = POOLS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, pool)) = pools.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(t, _)| *t == threads) {
+        return Some(pool.clone());
+    }
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()?);
+    let mut pools = pools.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, existing)) = pools.iter().find(|(t, _)| *t == threads) {
+        return Some(existing.clone());
+    }
+    if pools.len() < KEPT {
+        pools.push((threads, pool.clone()));
+    }
+    Some(pool)
+}
+
 /// Runs `f` on every tile index, in parallel unless `threads == Some(1)`.
 /// The result does not depend on the number of threads.
 #[cfg(feature = "parallel")]
@@ -227,9 +269,9 @@ fn map_tiles<T: Send, F: Fn(usize) -> T + Sync + Send>(n: usize, threads: Option
     use rayon::prelude::*;
     match threads {
         Some(1) => (0..n).map(f).collect(),
-        Some(t) => match rayon::ThreadPoolBuilder::new().num_threads(t).build() {
-            Ok(pool) => pool.install(|| (0..n).into_par_iter().map(&f).collect()),
-            Err(_) => (0..n).map(f).collect(),
+        Some(t) => match thread_pool(t) {
+            Some(pool) => pool.install(|| (0..n).into_par_iter().map(&f).collect()),
+            None => (0..n).map(f).collect(),
         },
         None => (0..n).into_par_iter().map(f).collect(),
     }
@@ -252,9 +294,9 @@ fn try_for_each_chunk<S: Send, F: Fn(usize, &mut [S]) -> Result<(), Error> + Syn
     use rayon::prelude::*;
     match threads {
         Some(1) => slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
-        Some(t) => match rayon::ThreadPoolBuilder::new().num_threads(t).build() {
-            Ok(pool) => pool.install(|| slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c))),
-            Err(_) => slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
+        Some(t) => match thread_pool(t) {
+            Some(pool) => pool.install(|| slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c))),
+            None => slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
         },
         None => slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
     }
@@ -320,8 +362,8 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
         use rayon::prelude::*;
         match options.threads {
             Some(1) => ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()),
-            Some(t) => match rayon::ThreadPoolBuilder::new().num_threads(t).build() {
-                Ok(pool) => {
+            Some(t) => match thread_pool(t) {
+                Some(pool) => {
                     let (s, digest) = pool.install(|| {
                         rayon::join(
                             || (0..layout.len()).into_par_iter().map(&encode_one).collect::<Result<Vec<_>, _>>(),
@@ -330,7 +372,7 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
                     });
                     (s?, digest)
                 }
-                Err(_) => ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()),
+                None => ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()),
             },
             None => {
                 let (s, digest) = rayon::join(

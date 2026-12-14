@@ -285,3 +285,60 @@ fn multipart_limits_and_bucket_deletion_with_pending_uploads() {
     assert_eq!(store.reap_uploads(0).unwrap(), 1);
     store.delete_bucket("lim").unwrap();
 }
+
+#[test]
+fn a_lost_index_never_deletes_the_data() {
+    let options =
+        |dir: &std::path::Path| StoreOptions { dir: dir.to_path_buf(), zstd_level: 3, slab: 4, cache_bytes: 64 << 20 };
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = open(dir.path());
+        store.create_bucket("b01").unwrap();
+        for i in 0..5 {
+            store.put("b01", &format!("obj{i}"), b"payload", None).unwrap();
+        }
+    }
+    let count_files = || {
+        let mut n = 0;
+        for shard in std::fs::read_dir(dir.path().join("raw")).unwrap() {
+            n += std::fs::read_dir(shard.unwrap().path()).unwrap().count();
+        }
+        n
+    };
+    assert_eq!(count_files(), 5);
+    // The index is gone (deleted, or a backup restored without it).
+    for f in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(dir.path().join(f));
+    }
+    let err = Store::open(&options(dir.path()), models(), Arc::new(Metrics::default())).err().unwrap();
+    assert!(matches!(err, StoreError::Inconsistent(_)), "{err}");
+    assert!(err.to_string().contains("was missing"), "{err}");
+    assert_eq!(count_files(), 5, "nothing deleted");
+    // The refused start left an empty index behind: a second start is
+    // refused too, since that index refers to none of the files.
+    let err = Store::open(&options(dir.path()), models(), Arc::new(Metrics::default())).err().unwrap();
+    assert!(err.to_string().contains("refers to none of them"), "{err}");
+    assert_eq!(count_files(), 5, "nothing deleted");
+    // An empty data directory starts as before.
+    let empty = tempfile::tempdir().unwrap();
+    assert!(Store::open(&options(empty.path()), models(), Arc::new(Metrics::default())).is_ok());
+}
+
+#[test]
+fn decode_limit_applies_to_reads_and_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).with_max_samples(10);
+    store.create_bucket("b01").unwrap();
+    for n in 0..4 {
+        store.put("b01", &format!("s/{n}.dcm"), &slice("7", n), None).unwrap();
+    }
+    // A stack of 4 × 16 × 16 samples exceeds a limit of 10: the series stays
+    // raw and readable instead of being archived.
+    let due = store.due(0, 2).unwrap();
+    assert_eq!(due.len(), 1);
+    let err = store.compact(&due[0]).err().unwrap();
+    assert!(err.to_string().contains("exceeds the decoder limit"), "{err}");
+    for n in 0..4 {
+        assert_eq!(&*store.get("b01", &format!("s/{n}.dcm")).unwrap().1, &slice("7", n));
+    }
+}

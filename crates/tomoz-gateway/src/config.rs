@@ -118,7 +118,9 @@ pub struct CompactionConfig {
     /// Slices per tile in archives (smaller tiles make single-object reads
     /// cheaper; larger ones compress slightly better).
     pub slab: u16,
-    /// Built-in predictor profile (`fast`, `balanced` or `max`).
+    /// Built-in predictor profile (`fast`, `balanced` or `max`). Archives
+    /// written with `fast` or `max` need Tomoz 0.3 or later to be read;
+    /// keep `balanced` while older readers access the data directory.
     pub profile: CompactionProfile,
 }
 
@@ -161,11 +163,27 @@ pub struct LimitsConfig {
     pub max_keys: u32,
     /// Concurrent connections.
     pub max_connections: usize,
+    /// Memory for request bodies, shared by all connections. A request
+    /// reserves its declared length before its body is read; requests that
+    /// do not fit wait for others to finish (up to 60 s, then `503
+    /// SlowDown`), so concurrent uploads cannot exhaust memory. A single
+    /// request larger than the budget still runs, alone.
+    pub max_request_buffer_bytes: u64,
+    /// Largest archive stack, in samples, the gateway decodes. The gateway
+    /// only decodes archives it wrote itself; the default (2³⁴) is the
+    /// decoder limit of Tomoz 0.1 and 0.2.
+    pub max_samples: u64,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { max_object_bytes: 4 << 30, max_keys: 1000, max_connections: 1024 }
+        Self {
+            max_object_bytes: 4 << 30,
+            max_keys: 1000,
+            max_connections: 1024,
+            max_request_buffer_bytes: 8 << 30,
+            max_samples: tomoz_codec::TRUSTED_MAX_SAMPLES,
+        }
     }
 }
 
@@ -221,8 +239,15 @@ impl Config {
         if !(1..=22).contains(&self.compaction.zstd_level) {
             return bad("compaction.zstd_level must be within 1..=22");
         }
-        if self.limits.max_keys == 0 || self.limits.max_connections == 0 {
-            return bad("limits.max_keys and limits.max_connections must be positive");
+        if self.limits.max_keys == 0
+            || self.limits.max_connections == 0
+            || self.limits.max_request_buffer_bytes == 0
+            || self.limits.max_samples == 0
+        {
+            return bad(
+                "limits.max_keys, limits.max_connections, limits.max_request_buffer_bytes and limits.max_samples \
+                 must be positive",
+            );
         }
         for b in &self.buckets {
             if !crate::store::valid_bucket(b) {

@@ -100,10 +100,15 @@ intervals:
 
 ### Built-in predictor profiles (`fast`, `balanced`, `max`)
 
-All three profiles are trained strictly on the same 81 TCIA training volumes
-(zero test leakage) and verified 100 % lossless on all 102 test series
-(37 TCIA + 20 CHAOS + 45 MosMedData). Throughput is measured across all 37 TCIA
-series on Arm Neoverse-N1 (`neon-dot` kernel, actual sample byte width):
+All three profiles are trained on the same 81 TCIA training volumes, none of
+which belongs to a test collection. The TCIA columns are reproduced byte for
+byte by `tomoz-lab profiles` (below): [`eval/tz1/profiles.csv`](../eval/tz1/profiles.csv)
+holds the size and the SHA-256 of every container, and every round trip is
+exact. The CHAOS and MosMedData columns and the JPEG-XL e9 reference come
+from the paper's extended evaluation; their data and scripts are not part of
+this repository, so they cannot be reproduced from it. Throughput is
+measured across all 37 TCIA series on Arm Neoverse-N1 (`neon-dot` kernel,
+actual sample byte width):
 
 | Profile | TCIA 37 | CT (12) | MR (9) | PET (6) | 2-D (10) | CHAOS (20) | MosMedData (45, 8 mm) | 1T Enc / Dec | 4T Enc / Dec |
 |---|---|---|---|---|---|---|---|---|---|
@@ -115,7 +120,10 @@ series on Arm Neoverse-N1 (`neon-dot` kernel, actual sample byte width):
 
 Across all 102 test volumes, `max` beats JPEG-XL e7 on **86/102** series
 (12/12 CT, 8/9 MR, 6/6 PET, 6/10 2-D, 20/20 CHAOS, 34/45 MosMedData), JPEG-LS
-on **100/102**, and JPEG 2000, HTJ2K, FFV1 and zstd-19 on **102/102**.
+on **100/102**, and JPEG 2000, HTJ2K, FFV1 and zstd-19 on **102/102**. Per
+volume, `max` is smaller than `balanced` on 36 of the 37 TCIA series (the
+other, an ACRIN-NSCLC-FDG-PET series, is 0.1 % larger) and `fast` is never
+smaller than `balanced`.
 
 ## Reading the results
 
@@ -141,7 +149,8 @@ on **100/102**, and JPEG 2000, HTJ2K, FFV1 and zstd-19 on **102/102**.
   every codec is within 3 %.
 - **Extended benchmarks (3-D video baselines and external CT cohorts).** In the
   accompanying paper's extended evaluation using the exact same shipped TZ1
-  models:
+  models (not reproducible from this repository, which holds neither these
+  cohorts nor the FFV1, x265 and JPEG-XL e9 runs):
   - **Lossless video baselines on the 27 TCIA volumes:** Tomoz is 22.2 %
     [18.9, 25.7] smaller than FFV1, 18.8 % smaller than lossless x265 on all
     15/15 volumes within x265's bit-depth range, and 4.5 % [2.5, 6.5] smaller
@@ -185,3 +194,13 @@ uv run tomoz-lab eval --data ../data/tz1 --out ../eval/tz1
 The evaluation needs the Tomoz Python bindings (`maturin develop --release`
 in `crates/tomoz-python`). It resumes where it stopped if interrupted. Sizes
 are deterministic and reproduce exactly; times depend on the machine.
+
+The profile table's TCIA columns:
+
+```sh
+uv run tomoz-lab profiles --data ../data/tz1 --out ../eval/tz1/profiles.csv
+```
+
+writes the size and SHA-256 of every container and prints the mean bits per
+sample of each profile per group; the file in the repository must come out
+identical.

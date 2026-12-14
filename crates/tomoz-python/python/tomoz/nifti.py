@@ -31,6 +31,33 @@ _DTYPE_FROM_CODE: dict[int, tuple[np.dtype[Any], int]] = {
     512: (np.dtype(np.uint16), 16),
 }
 
+#: Names of the other NIfTI-1 datatype codes, for error messages.
+DATATYPE_NAMES: dict[int, str] = {
+    1: "binary",
+    2: "uint8",
+    4: "int16",
+    8: "int32",
+    16: "float32",
+    32: "complex64",
+    64: "float64",
+    128: "rgb24",
+    256: "int8",
+    512: "uint16",
+    768: "uint32",
+    1024: "int64",
+    1280: "uint64",
+    1536: "float128",
+    1792: "complex128",
+    2048: "complex256",
+    2304: "rgba32",
+}
+
+
+def datatype_name(code: int) -> str:
+    """Human-readable name of a NIfTI-1 datatype code."""
+    return DATATYPE_NAMES.get(code, f"datatype {code}")
+
+
 _CODE_FROM_DTYPE: dict[np.dtype[Any], tuple[int, int]] = {
     np.dtype(np.uint8): (2, 8),
     np.dtype(np.int8): (256, 8),
@@ -256,6 +283,38 @@ def build_header(
     return bytes(buf), be
 
 
+def _check_datatype(p: Path, header: NiftiHeader) -> None:
+    if header.datatype not in _DTYPE_FROM_CODE:
+        raise TypeError(
+            f"{p}: NIfTI {datatype_name(header.datatype)} ({header.bitpix}-bit) voxels are not supported; "
+            "Tomoz compresses 8- and 16-bit integer volumes (uint8, int8, uint16, int16)"
+        )
+    bits = _DTYPE_FROM_CODE[header.datatype][1]
+    if header.bitpix != bits:
+        raise ValueError(f"{p}: NIfTI bitpix {header.bitpix} does not match {datatype_name(header.datatype)}")
+
+
+def read_nifti_header(path: str | Path) -> NiftiHeader:
+    """Reads the fixed 348-byte header of a `.nii` or `.nii.gz` file (and its
+    extension flags) without reading the voxels.
+
+    Raises:
+        TypeError: the voxels are not 8- or 16-bit integers.
+        ValueError: the file is not a valid single-file NIfTI-1 image.
+    """
+    p = Path(path)
+    with p.open("rb") as raw_f:
+        magic = raw_f.read(2)
+    opener = gzip.open if magic == b"\x1f\x8b" else open
+    with opener(p, "rb") as f:
+        fixed = f.read(352)
+    if len(fixed) < 352:
+        raise ValueError(f"{p}: truncated NIfTI-1 header")
+    header = parse_header(fixed)
+    _check_datatype(p, header)
+    return header
+
+
 def read_nifti(path: str | Path) -> tuple[np.ndarray, NiftiHeader]:
     """Reads an 8- or 16-bit integer `.nii` or `.nii.gz` file as `(array_zyx, header)`."""
     p = Path(path)
@@ -268,11 +327,7 @@ def read_nifti(path: str | Path) -> tuple[np.ndarray, NiftiHeader]:
         if len(fixed) < 352:
             raise ValueError(f"{p}: truncated NIfTI-1 header")
         hdr_probe = parse_header(fixed)
-        if hdr_probe.datatype not in _DTYPE_FROM_CODE:
-            raise TypeError(
-                f"{p}: NIfTI datatype {hdr_probe.datatype} ({hdr_probe.bitpix}-bit) is not supported; "
-                "Tomoz compresses 8- and 16-bit integer volumes (uint8, int8, uint16, int16)"
-            )
+        _check_datatype(p, hdr_probe)
         extra_hdr = f.read(hdr_probe.vox_offset - 352) if hdr_probe.vox_offset > 352 else b""
         if len(extra_hdr) != hdr_probe.vox_offset - 352:
             raise ValueError(f"{p}: truncated NIfTI-1 extended header")

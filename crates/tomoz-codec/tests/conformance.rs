@@ -4,7 +4,8 @@
 //!
 //! The volumes are synthetic phantoms generated from a seed, so the cases fit
 //! in `tests/conformance/cases.json`, which pins the SHA-256 of the samples
-//! and of the container produced with the built-in models. The JavaScript
+//! and of the container produced with the built-in models of each predictor
+//! profile (`balanced` when a case names none). The JavaScript
 //! test of the WebAssembly build (`crates/tomoz-wasm/js/test`) runs the same
 //! cases. When the format or the built-in models change on purpose, refresh
 //! the hashes with `TOMOZ_BLESS=1 cargo test -p tomoz-codec --test conformance`.
@@ -12,7 +13,9 @@
 #![allow(clippy::unwrap_used)] // Helpers of tests panic on unexpected errors.
 
 use sha2::{Digest, Sha256};
-use tomoz_codec::{DecodeOptions, EncodeOptions, ModelSet, Volume, decode, decode_slices, encode, value_range};
+use tomoz_codec::{
+    DecodeOptions, EncodeOptions, ModelSet, Profile, Volume, decode, decode_slices, encode, value_range,
+};
 
 const CASES: &str = "tests/conformance/cases.json";
 
@@ -76,12 +79,15 @@ fn containers_are_identical_everywhere() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CASES);
     let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let bless = std::env::var_os("TOMOZ_BLESS").is_some();
-    let models = ModelSet::builtin();
-    let ids = [models.two_d.id().to_string(), models.three_d.id().to_string()];
+    let registry = ModelSet::builtin_registry();
+    let profiles = Profile::ALL;
+    let ids = |set: &ModelSet| [set.two_d.id().to_string(), set.three_d.id().to_string()];
     let mut failures = Vec::new();
     for case in doc["cases"].as_array_mut().unwrap() {
         let n = |k: &str| case[k].as_u64().unwrap_or_else(|| panic!("{k}"));
         let name = case["name"].as_str().unwrap().to_owned();
+        let profile: Profile = case["profile"].as_str().unwrap_or("balanced").parse().unwrap();
+        let models = ModelSet::for_profile(profile);
         let volume = phantom(
             n("depth") as usize,
             n("height") as usize,
@@ -109,7 +115,7 @@ fn containers_are_identical_everywhere() {
                 "{name}: {threads:?} threads"
             );
         }
-        let decode_options = DecodeOptions::with_registry(&models);
+        let decode_options = DecodeOptions::with_registry(&registry);
         assert_eq!(decode(&bytes, &decode_options).unwrap(), volume, "{name}: round trip");
         let depth = volume.depth();
         let part = decode_slices(&bytes, &decode_options, depth / 2..depth).unwrap();
@@ -130,16 +136,27 @@ fn containers_are_identical_everywhere() {
         }
     }
     if bless {
-        doc["model_2d"] = ids[0].clone().into();
-        doc["model_3d"] = ids[1].clone().into();
+        let balanced = ids(&ModelSet::for_profile(Profile::Balanced));
+        doc["model_2d"] = balanced[0].clone().into();
+        doc["model_3d"] = balanced[1].clone().into();
+        for profile in profiles {
+            let [two_d, three_d] = ids(&ModelSet::for_profile(profile));
+            doc["profiles"][profile.as_str()] = serde_json::json!({ "model_2d": two_d, "model_3d": three_d });
+        }
         std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
         return;
     }
-    let pinned = [doc["model_2d"].as_str().unwrap_or(""), doc["model_3d"].as_str().unwrap_or("")];
+    for profile in profiles {
+        let pinned = &doc["profiles"][profile.as_str()];
+        let pinned = [pinned["model_2d"].as_str().unwrap_or(""), pinned["model_3d"].as_str().unwrap_or("")];
+        let builtin = ids(&ModelSet::for_profile(profile));
+        if pinned != [builtin[0].as_str(), builtin[1].as_str()] {
+            failures.push(format!("{}: pinned models {pinned:?}, built-in models are {builtin:?}", profile.as_str()));
+        }
+    }
     assert!(
         failures.is_empty(),
-        "conformance hashes differ:\n  {}\n(pinned with models {pinned:?}, built-in models are {ids:?}; \
-         if the change is intended, run with TOMOZ_BLESS=1)",
+        "conformance hashes differ:\n  {}\n(if the change is intended, run with TOMOZ_BLESS=1)",
         failures.join("\n  ")
     );
 }

@@ -51,3 +51,35 @@ def test_eight_bit_throughput_and_small_group_ci(tmp_path):
     md = evaluate.markdown(summary)
     assert "– (n<6)" in md
     assert "+20.0 %" in md
+
+
+def test_profile_summary_counts_each_volume_once(tmp_path):
+    path = tmp_path / "profiles.csv"
+    volumes = [("ct-a", "CT", (2, 10, 10)), ("ct-b", "CT", (1, 100, 100)), ("mg-a", "MG", (1, 20, 20))]
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=evaluate.PROFILE_FIELDS)
+        w.writeheader()
+        for vid, modality, (d, h, wd) in volumes:
+            for profile, bps in [("fast", 5.0), ("max", 4.0)]:
+                extra = 1.0 if vid == "ct-b" else 0.0
+                w.writerow(
+                    {
+                        "id": vid,
+                        "collection": "X",
+                        "modality": modality,
+                        "depth": d,
+                        "height": h,
+                        "width": wd,
+                        "bits_stored": 12,
+                        "profile": profile,
+                        "bytes": int((bps + extra) * d * h * wd / 8),
+                        "bits_per_sample": bps + extra,
+                        "sha256": "0" * 64,
+                        "lossless": True,
+                    }
+                )
+    summary = evaluate.summarize_profiles(path)
+    assert list(summary) == ["fast", "max"]
+    # Means over volumes, not samples: the large CT counts once.
+    assert summary["fast"] == {"CT": 5.5, "2-D": 5.0, "all": 5.333}
+    assert summary["max"]["CT"] == 4.5

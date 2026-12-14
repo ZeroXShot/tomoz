@@ -116,6 +116,94 @@ def run(data_dir: Path, out_csv: Path, models_dir: Path | None, limit: int | Non
             f.flush()
 
 
+#: Columns of the per-profile results (``eval/tz1/profiles.csv``).
+PROFILE_FIELDS = [
+    "id",
+    "collection",
+    "modality",
+    "depth",
+    "height",
+    "width",
+    "bits_stored",
+    "profile",
+    "bytes",
+    "bits_per_sample",
+    "sha256",
+    "lossless",
+]
+
+#: Groups of the profile table in ``docs/evaluation.md``, by modality.
+PROFILE_GROUPS = {
+    "CT": {"CT"},
+    "MR": {"MR"},
+    "PET": {"PT"},
+    "2-D": PROJECTION_MODALITIES,
+}
+
+
+def profiles(data_dir: Path, out_csv: Path, names: tuple[str, ...] = ("fast", "balanced", "max")) -> None:
+    """Codes every test volume with each built-in predictor profile, with the
+    tiling of :func:`run`, checks the round trip and writes sizes and the
+    SHA-256 of each container. Sizes and hashes are deterministic: any
+    machine reproduces this file byte for byte."""
+    import hashlib
+
+    import tomoz
+
+    metas = [json.loads(p.read_text()) for p in sorted(data_dir.glob("*.json"))]
+    metas = [m for m in metas if m.get("split") == "test"]
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=PROFILE_FIELDS)
+        w.writeheader()
+        for m in metas:
+            vol = np.load(data_dir / f"{m['id']}.npy")
+            slab = 1 if m["modality"] in PROJECTION_MODALITIES else 32
+            for name in names:
+                data = tomoz.encode(vol, slab=slab, profile=name)
+                lossless = bool(np.array_equal(tomoz.decode(data), vol))
+                log.info("%s %s: %d bytes", m["id"], name, len(data))
+                w.writerow(
+                    {
+                        "id": m["id"],
+                        "collection": m["collection"],
+                        "modality": m["modality"],
+                        "depth": vol.shape[0],
+                        "height": vol.shape[1],
+                        "width": vol.shape[2],
+                        "bits_stored": m.get("bits_stored"),
+                        "profile": name,
+                        "bytes": len(data),
+                        "bits_per_sample": round(8 * len(data) / vol.size, 5),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "lossless": lossless,
+                    }
+                )
+            f.flush()
+
+
+def summarize_profiles(csv_path: Path) -> dict[str, dict[str, float]]:
+    """Mean bits per sample of each profile, per group and over all volumes
+    (each volume counts once), as in ``docs/evaluation.md``."""
+    with csv_path.open() as f:
+        rows = list(csv.DictReader(f))
+    out: dict[str, dict[str, float]] = {}
+    for name in dict.fromkeys(r["profile"] for r in rows):
+        mine = [r for r in rows if r["profile"] == name]
+        if not all(r["lossless"] == "True" for r in mine):
+            raise ValueError(f"profile {name}: a round trip was not exact")
+        groups = {g: [r for r in mine if r["modality"] in mods] for g, mods in PROFILE_GROUPS.items()}
+        groups["all"] = mine
+
+        def bits_per_sample(r: dict[str, str]) -> float:
+            return 8 * int(r["bytes"]) / (int(r["depth"]) * int(r["height"]) * int(r["width"]))
+
+        out[name] = {
+            g: round(float(np.mean([bits_per_sample(r) for r in rs])), 3) for g, rs in groups.items() if rs
+        }
+    return out
+
+
 def bootstrap_ci(values: np.ndarray, reps: int = 10_000, seed: int = 0) -> tuple[float, float]:
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(values), size=(reps, len(values)))

@@ -364,10 +364,12 @@ impl Volume {
     }
 }
 
-/// Smallest and largest value of `bits`-bit samples.
+/// Smallest and largest value of `bits`-bit samples. `bits` is clamped to
+/// `1..=31`, the widths whose range an `i32` holds (Tomoz volumes use
+/// `1..=`[`MAX_BITS`]).
 #[must_use]
 pub fn value_range(bits: u8, signed: bool) -> (i32, i32) {
-    let b = u32::from(bits);
+    let b = u32::from(bits.clamp(1, 31));
     if signed { (-(1 << (b - 1)), (1 << (b - 1)) - 1) } else { (0, (1 << b) - 1) }
 }
 
@@ -485,7 +487,8 @@ impl Mapping {
     pub(crate) fn decode_table(bytes: &[u8], offset: i32, max_mapped: i32) -> Result<Self, Error> {
         let mut dec = Decoder::new(bytes);
         let span = dec.decode_bypass(17) as usize;
-        if span > 1 << 16 {
+        // The span of 16-bit samples is at most 2^16 - 1.
+        if span >= 1 << 16 {
             return Err(Error::Corrupt("packing table span out of range"));
         }
         let mut models = [BitModel::new(); 4];

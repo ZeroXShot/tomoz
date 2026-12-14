@@ -2,7 +2,8 @@
 
 Tomoz ships three predictor profiles (`fast`, `balanced` and `max`), all using
 the standard `TMZ1` v1 container format and registered together in
-`ModelSet::builtin_registry()` so any decoder handles all three transparently.
+`ModelSet::builtin_registry()`, so every decoder since Tomoz 0.3 handles all
+three transparently (Tomoz 0.1 and 0.2 ship only the `balanced` models).
 
 | Profile | File | Kind | Identifier | Network | Size |
 |---|---|---|---|---|---|
@@ -62,6 +63,21 @@ should use the held-out test benchmarks in [docs/evaluation.md](../../../docs/ev
 | `tz1-2d` (12-48-48-6) | 7.009 bits/sample | 7.030 bits/sample |
 | `tz1-max-3d` (30-96-96-6) | 5.141 bits/sample | 5.171 bits/sample |
 | `tz1-max-2d` (12-96-96-6) | 7.410 bits/sample | 7.423 bits/sample |
+
+`training-report.json` is the report (`report.json`) `tomoz-lab train` wrote for the
+`balanced` models (hyper-parameters, training volumes, loss history); the
+reports of the `fast` and `max` runs were not kept, so their figures above
+are as recorded when they were trained. The report now gives
+the validation figure on samples held out from checkpoint selection and
+prior estimation (`validation_bits_per_sample`), separately from the
+samples used for those choices (`selection_bits_per_sample`).
+
+What does not depend on training is checked for every profile: the
+conformance cases (`tests/conformance/cases.json`) pin the containers each
+profile produces on every platform and kernel, the golden vectors
+(`tests/golden/predictions.json`) check the shipped networks against the
+Python reference prediction by prediction, and `eval/tz1/profiles.csv`
+reproduces the test-set results byte for byte.
 
 PyTorch on CPU is deterministic for a fixed thread count; retraining on
 another machine gives models of equivalent quality but not necessarily the

@@ -65,6 +65,9 @@ pub enum StoreError {
     /// Index failure.
     #[error("index: {0}")]
     Index(#[from] rusqlite::Error),
+    /// The data directory does not match its index; nothing was changed.
+    #[error("data directory: {0}")]
+    Inconsistent(String),
 }
 
 /// Where the current version of an object is, as the index says.
@@ -131,7 +134,10 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Random 128-bit identifiers from the operating system's hash seeds.
+/// Unique 128-bit file identifiers: a counter and the clock, hashed with
+/// SipHash keys that the standard library seeds from the operating system at
+/// startup. They only need to be unique (file names); they are not secrets
+/// and nothing relies on them being unpredictable.
 struct Ids {
     a: RandomState,
     b: RandomState,
@@ -238,6 +244,7 @@ pub struct Store {
     zstd_level: i32,
     slab: u16,
     max_object_bytes: u64,
+    max_samples: u64,
     cache: Cache,
     metrics: Arc<Metrics>,
 }
@@ -345,6 +352,7 @@ impl Store {
             let _ = fs::remove_file(e?.path());
         }
         let db_path = dir.join("index.sqlite");
+        let index_existed = db_path.exists();
         let db = Connection::open(&db_path)?;
         db.execute_batch(SCHEMA)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -364,10 +372,11 @@ impl Store {
             zstd_level: options.zstd_level,
             slab: options.slab,
             max_object_bytes: 4 << 30,
+            max_samples: tomoz_codec::TRUSTED_MAX_SAMPLES,
             cache: Cache::new(options.cache_bytes),
             metrics,
         };
-        store.remove_orphans()?;
+        store.remove_orphans(index_existed)?;
         store.refresh_gauges()?;
         Ok(store)
     }
@@ -377,6 +386,19 @@ impl Store {
     pub fn with_max_object_bytes(mut self, bytes: u64) -> Self {
         self.max_object_bytes = bytes;
         self
+    }
+
+    /// Sets the largest archive stack, in samples, the store decodes
+    /// (default [`tomoz_codec::TRUSTED_MAX_SAMPLES`]: the store only decodes
+    /// archives it wrote itself).
+    #[must_use]
+    pub fn with_max_samples(mut self, samples: u64) -> Self {
+        self.max_samples = samples;
+        self
+    }
+
+    fn decode_options(&self) -> DecodeOptions<'_> {
+        DecodeOptions { max_samples: self.max_samples, ..DecodeOptions::with_registry(&self.registry) }
     }
 
     /// Checks that the index is reachable.
@@ -417,10 +439,17 @@ impl Store {
         self.dir.join("parts").join(&blob[..2]).join(blob)
     }
 
-    /// Deletes files the index does not refer to.
-    fn remove_orphans(&self) -> Result<usize, StoreError> {
+    /// Deletes files the index does not refer to: objects, archives and parts
+    /// written by an operation that was interrupted before its index update,
+    /// or whose index update removed them before the files were deleted.
+    ///
+    /// When the index refers to no file at all (it did not exist and was
+    /// just created, or it was replaced by an empty one) while the data
+    /// directory holds files, every file would be an orphan: that is a lost
+    /// index, not an interrupted operation, so the store refuses to start
+    /// and deletes nothing.
+    fn remove_orphans(&self, index_existed: bool) -> Result<usize, StoreError> {
         let db = self.db();
-        let mut removed = 0;
         let referenced = |sql: &str| -> Result<std::collections::HashSet<String>, StoreError> {
             let mut stmt = db.prepare(sql)?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -429,6 +458,8 @@ impl Store {
         let blobs = referenced("SELECT blob FROM objects WHERE blob IS NOT NULL")?;
         let archives = referenced("SELECT file FROM archives")?;
         let parts = referenced("SELECT blob FROM parts")?;
+        let mut orphans = Vec::new();
+        let mut files = 0usize;
         for (sub, keep) in [("raw", &blobs), ("archives", &archives), ("parts", &parts)] {
             for shard in fs::read_dir(self.dir.join(sub))? {
                 let shard = shard?.path();
@@ -437,13 +468,28 @@ impl Store {
                 }
                 for f in fs::read_dir(&shard)? {
                     let path = f?.path();
+                    files += 1;
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if !keep.contains(&name) {
-                        fs::remove_file(&path)?;
-                        removed += 1;
+                        orphans.push(path);
                     }
                 }
             }
+        }
+        let references_nothing = blobs.is_empty() && archives.is_empty() && parts.is_empty();
+        if files > 0 && (!index_existed || references_nothing) {
+            return Err(StoreError::Inconsistent(format!(
+                "{} holds {files} stored files but its index ({}) {}; refusing to start, which would delete \
+                 them. Restore index.sqlite from a backup, or move raw/, archives/ and parts/ away to start an \
+                 empty store",
+                self.dir.display(),
+                self.dir.join("index.sqlite").display(),
+                if index_existed { "refers to none of them" } else { "was missing" },
+            )));
+        }
+        let removed = orphans.len();
+        for path in orphans {
+            fs::remove_file(&path)?;
         }
         if removed > 0 {
             tracing::warn!(removed, "removed files left over by an interrupted operation");
@@ -776,7 +822,7 @@ impl Store {
         let Some((stack, range)) = archive.instance_slices(instance) else {
             return archive.rebuild(instance, None, &entry.metadata).map_err(corrupt);
         };
-        let options = DecodeOptions::with_registry(&self.registry);
+        let options = self.decode_options();
         let stack_bytes = archive.stack(stack);
         let header = tomoz_codec::inspect(stack_bytes).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let slab = usize::from(header.slab);
@@ -999,9 +1045,29 @@ impl Store {
             })
         };
         let (bytes, report) = tomoz_archive::pack(&refs, &options).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        // The raw copies are on disk and the archive holds their SHA-256:
+        // free them before verifying, which then holds one stack and a few
+        // restored objects at a time.
+        drop(refs);
+        drop(files);
         // Every object must come back byte for byte before the raw copies go.
-        let archive = tomoz_archive::Archive::open(&bytes).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        archive.restore_all(&self.registry).map_err(|e| StoreError::Corrupt(format!("verification failed: {e}")))?;
+        let archive = tomoz_archive::Archive::open(&bytes)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?
+            .with_max_samples(self.max_samples);
+        let mut restored = 0usize;
+        archive
+            .restore_each(&self.registry, |i, data| {
+                let sha = &members[i].3;
+                if <[u8; 32]>::from(Sha256::digest(&data))[..] != sha[..] {
+                    return Err(tomoz_archive::Error::Digest(i));
+                }
+                restored += 1;
+                Ok(())
+            })
+            .map_err(|e| StoreError::Corrupt(format!("verification failed: {e}")))?;
+        if restored != members.len() {
+            return Err(StoreError::Corrupt(format!("verification restored {restored} of {} objects", members.len())));
+        }
         let file = format!("{}.tmzd", self.ids.next());
         write_atomic(&self.dir.join("tmp"), &self.archive_path(&file), &bytes)?;
         let moved = {

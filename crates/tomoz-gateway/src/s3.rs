@@ -28,6 +28,12 @@ pub struct Gateway {
     /// Metrics.
     pub metrics: Arc<Metrics>,
     requests: AtomicU64,
+    /// Memory for request bodies, in units of [`BODY_UNIT`] bytes.
+    body_budget: tokio::sync::Semaphore,
+    body_units: u32,
+    /// Until when (milliseconds since the epoch) the last successful health
+    /// check is reused.
+    healthy_until: AtomicU64,
 }
 
 impl Gateway {
@@ -39,9 +45,56 @@ impl Gateway {
         credentials: Option<Credentials>,
         metrics: Arc<Metrics>,
     ) -> Self {
-        Self { store, config, credentials, metrics, requests: AtomicU64::new(0) }
+        let body_units = u32::try_from(config.limits.max_request_buffer_bytes.div_ceil(BODY_UNIT as u64))
+            .unwrap_or(u32::MAX)
+            .min(u32::try_from(tokio::sync::Semaphore::MAX_PERMITS).unwrap_or(u32::MAX))
+            .max(1);
+        Self {
+            store,
+            config,
+            credentials,
+            metrics,
+            requests: AtomicU64::new(0),
+            body_budget: tokio::sync::Semaphore::new(body_units as usize),
+            body_units,
+            healthy_until: AtomicU64::new(0),
+        }
+    }
+
+    /// Reserves memory for a request body of `bytes` bytes in the budget
+    /// shared by all connections, waiting for other requests to finish when
+    /// it is spent. A body larger than the whole budget reserves all of it.
+    async fn reserve_body(&self, bytes: usize) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, S3Error> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let units = u32::try_from(bytes.div_ceil(BODY_UNIT)).unwrap_or(u32::MAX).min(self.body_units);
+        match tokio::time::timeout(BODY_BUDGET_WAIT, self.body_budget.acquire_many(units)).await {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            _ => Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate.")),
+        }
+    }
+
+    /// Whether the index is reachable; a success is reused for one second so
+    /// that frequent probes do not each occupy a blocking thread.
+    async fn healthy(&self) -> bool {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if now_ms < self.healthy_until.load(Ordering::Relaxed) {
+            return true;
+        }
+        let store = self.store.clone();
+        let ok = tokio::task::spawn_blocking(move || store.healthy()).await.unwrap_or(false);
+        if ok {
+            self.healthy_until.store(now_ms + 1000, Ordering::Relaxed);
+        }
+        ok
     }
 }
+
+/// Granularity of the request body budget.
+const BODY_UNIT: usize = 64 << 10;
+/// How long a request waits for memory in the body budget.
+const BODY_BUDGET_WAIT: Duration = Duration::from_secs(60);
 
 /// An S3 error response.
 #[derive(Debug)]
@@ -222,7 +275,12 @@ where
         ));
     }
     let mut limited = std::pin::pin!(Limited::new(body, limit));
-    let mut out = Vec::with_capacity(declared_len.unwrap_or(0).min(1 << 20));
+    // The declared length is reserved in the body budget and below the
+    // limit: allocating it at once avoids growing (and copying) the buffer.
+    let mut out = Vec::new();
+    if out.try_reserve_exact(declared_len.unwrap_or(0)).is_err() {
+        return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."));
+    }
     loop {
         let next = tokio::time::timeout(BODY_IDLE_TIMEOUT, limited.as_mut().frame()).await.map_err(|_| {
             S3Error::new(
@@ -278,9 +336,7 @@ where
     let path = parts.uri.path().to_owned();
     // Internal endpoints: '_' cannot start a bucket name.
     if path == "/_tomoz/health" {
-        let store = gw.store.clone();
-        let ok = tokio::task::spawn_blocking(move || store.healthy()).await.unwrap_or(false);
-        return if ok {
+        return if gw.healthy().await {
             (Operation::Other, Ok(Response::new(Full::new(Bytes::from_static(b"ok\n")))))
         } else {
             (
@@ -315,11 +371,26 @@ where
     let limit = usize::try_from(gw.config.limits.max_object_bytes).unwrap_or(usize::MAX).saturating_add(1 << 20);
     let declared_len =
         headers.iter().find(|(n, _)| n == "content-length").and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    // Reserve the body's memory before reading it, in a budget shared by all
+    // connections: a body of unknown length (chunked transfer encoding)
+    // reserves the largest size allowed. The reservation lasts until the
+    // request is answered, since the data stays in memory until then.
+    let expected = declared_len
+        .or_else(|| hyper::body::Body::size_hint(&body).exact().and_then(|n| usize::try_from(n).ok()))
+        .unwrap_or(limit)
+        .min(limit);
+    let _reservation = match gw.reserve_body(expected).await {
+        Ok(r) => r,
+        Err(e) => return (op, Err(e)),
+    };
     let raw = match read_body(body, limit, declared_len).await {
         Ok(b) => b,
         Err(e) => return (op, Err(e)),
     };
-    let data = match verify_payload(auth, &headers, raw) {
+    // On CompleteMultipartUpload, `x-amz-checksum-*` headers describe the
+    // assembled object, not the request body (the XML list of parts).
+    let body_checksums = !(parts.method == Method::POST && has(&params, "uploadId"));
+    let data = match verify_payload(auth, &headers, raw, body_checksums) {
         Ok(d) => d,
         Err(e) => {
             gw.metrics.auth_failures.inc();
@@ -386,16 +457,27 @@ fn verify_headers(
     }
 }
 
-fn verify_payload(auth: AuthContext, headers: &[(String, String)], raw: Vec<u8>) -> Result<Vec<u8>, S3Error> {
-    let bad_digest = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", m.to_owned());
+fn verify_payload(
+    auth: AuthContext,
+    headers: &[(String, String)],
+    raw: Vec<u8>,
+    body_checksums: bool,
+) -> Result<Vec<u8>, S3Error> {
+    let reject = |e: sigv4::AuthError| match e {
+        sigv4::AuthError::UnsupportedChecksum(_) => {
+            S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string())
+        }
+        e => S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", e.to_string()),
+    };
     let data = match auth {
         AuthContext::Verified(v) => {
-            sigv4::payload_owned(raw, &v.payload, Some(&v), headers).map_err(|e| bad_digest(&e.to_string()))?
+            sigv4::payload_checked(raw, &v.payload, Some(&v), headers, body_checksums).map_err(reject)?
         }
         AuthContext::Unauthenticated(mode) => {
-            sigv4::payload_owned(raw, &mode, None, headers).map_err(|e| bad_digest(&e.to_string()))?
+            sigv4::payload_checked(raw, &mode, None, headers, body_checksums).map_err(reject)?
         }
     };
+    let bad_digest = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", m.to_owned());
     if let Some((_, md5)) = headers.iter().find(|(n, _)| n == "content-md5") {
         let actual = base64(&Md5::digest(&data));
         if actual != md5.trim() {
@@ -733,5 +815,36 @@ mod tests {
         let resp = rt.block_on(handle(gw, req)).unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert!(!polled.load(Ordering::SeqCst), "body was polled despite failed authentication");
+    }
+
+    #[test]
+    fn request_bodies_share_a_memory_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config { data_dir: dir.path().to_path_buf(), ..Config::default() };
+        config.limits.max_request_buffer_bytes = 4 * BODY_UNIT as u64;
+        let metrics = Arc::new(Metrics::default());
+        let opts =
+            crate::store::StoreOptions { dir: dir.path().to_path_buf(), zstd_level: 3, slab: 4, cache_bytes: 1 << 20 };
+        let store = Arc::new(Store::open(&opts, tomoz_codec::ModelSet::untrained(), metrics.clone()).unwrap());
+        let gw = Arc::new(Gateway::new(store, Arc::new(config), None, metrics));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            assert!(gw.reserve_body(0).await.unwrap().is_none(), "empty bodies reserve nothing");
+            let a = gw.reserve_body(3 * BODY_UNIT).await.unwrap();
+            let b = gw.reserve_body(1).await.unwrap();
+            // The budget is spent: the next request waits, then gives up.
+            let waited = gw.reserve_body(BODY_UNIT).await;
+            assert!(matches!(waited, Err(ref e) if e.code == "SlowDown"), "{waited:?}");
+            drop(a);
+            // A body larger than the whole budget reserves all of it, alone.
+            let other = gw.clone();
+            let c = tokio::spawn(async move {
+                other.reserve_body(100 * BODY_UNIT).await.map(|p| p.map(|p| p.num_permits())).map_err(|e| e.code)
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!c.is_finished(), "the large body waits for the small one");
+            drop(b);
+            assert_eq!(c.await.unwrap(), Ok(Some(4)));
+        });
     }
 }
