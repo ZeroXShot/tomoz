@@ -7,7 +7,7 @@ use tomoz_codec::{EncodeOptions, Volume};
 use tomoz_dicom::{DatasetEncoding, LayoutError, ParsedFile, PixelLayout};
 
 use crate::format::{FIXED, InstanceEntry, InstanceKind};
-use crate::{Error, MAGIC, VERSION};
+use crate::{Error, MAGIC, VERSION, VERSION_V2};
 
 /// Settings of [`pack`].
 #[derive(Clone, Debug)]
@@ -85,6 +85,7 @@ struct StackKey {
     series: String,
     rows: u32,
     columns: u32,
+    samples_per_pixel: u8,
     bits_stored: u8,
     signed: bool,
     orientation: Option<[i64; 6]>,
@@ -150,6 +151,7 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
                     series: a.series_instance_uid.clone().unwrap_or_default(),
                     rows: layout.rows,
                     columns: layout.columns,
+                    samples_per_pixel: layout.samples_per_pixel,
                     bits_stored: layout.bits_stored,
                     signed: layout.signed,
                     orientation: a.image_orientation.map(|o| o.map(|v| (v * 1e3).round() as i64)),
@@ -201,14 +203,18 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
 
     let mut stacks: Vec<Vec<u8>> = Vec::new();
     let mut metadata = Vec::new();
+    let mut has_color_instances = false;
     for (key, mut members) in groups {
         members.sort_by(|a, b| a.order.cmp(&b.order).then(a.index.cmp(&b.index)));
         let depth: usize = members.iter().map(|m| m.layout.frames as usize).sum();
-        let total_samples = depth * key.rows as usize * key.columns as usize;
+        let total_samples = depth * key.rows as usize * key.columns as usize * usize::from(key.samples_per_pixel);
         let mut values_u16 = if key.signed { Vec::new() } else { Vec::with_capacity(total_samples) };
         let mut values_i16 = if key.signed { Vec::with_capacity(total_samples) } else { Vec::new() };
         let stack = u32::try_from(stacks.len()).map_err(|_| Error::TooLarge("stacks"))?;
         let mut slice = 0u32;
+        if key.samples_per_pixel == 3 {
+            has_color_instances = true;
+        }
         for m in &members {
             let bytes = files[m.index].1;
             let samples = m.layout.extract(&bytes[m.pixel.clone()]).expect("classified pixel data length checked");
@@ -240,7 +246,9 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
             slice += m.layout.frames;
             report.coded += 1;
         }
-        let volume = if key.signed {
+        let volume = if key.samples_per_pixel == 3 {
+            Volume::from_u16_rgb(depth, key.rows as usize, key.columns as usize, key.bits_stored, values_u16)?
+        } else if key.signed {
             Volume::from_i16_vec(depth, key.rows as usize, key.columns as usize, key.bits_stored, values_i16)?
         } else {
             Volume::from_u16_vec(depth, key.rows as usize, key.columns as usize, key.bits_stored, values_u16)?
@@ -274,8 +282,9 @@ pub fn pack(files: &[(String, &[u8])], options: &PackOptions) -> Result<(Vec<u8>
     let stored_offset = metadata_offset + metadata_frame.len() as u64;
     let mut stack_offset = stored_offset + stored_blob.len() as u64;
     let mut out = Vec::new();
+    let version = if has_color_instances { VERSION_V2 } else { VERSION };
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&instance_count.to_le_bytes());
     out.extend_from_slice(&(stacks.len() as u32).to_le_bytes());

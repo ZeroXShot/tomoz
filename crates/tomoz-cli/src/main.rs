@@ -8,14 +8,17 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet, Profile, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, FormatVersion, Model, ModelSet, Predictor, Profile, Volume};
 
 #[derive(Parser)]
 #[command(name = "tomoz", version, about = "Learned lossless compression for medical image volumes")]
 struct Cli {
-    /// Built-in predictor profile (fast, balanced, max).
+    /// Built-in predictor profile (turbo, fast, balanced, max).
     #[arg(long, global = true, value_name = "PROFILE")]
     profile: Option<String>,
+    /// Use the TMZ2 (v2) 4-way rANS container format (automatic for --profile turbo and RGB).
+    #[arg(long, global = true)]
+    v2: bool,
     /// Model files (TZM1): each replaces the profile's model of the same kind
     /// (2-D or 3-D) for encoding, and is added to the models available for
     /// decoding.
@@ -137,8 +140,8 @@ fn main() {
     }
 }
 
-/// Models used for encoding and the registry used for decoding.
-fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(ModelSet, Vec<Model>)> {
+/// Models used for encoding, selected profile, and the registry used for decoding.
+fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(Profile, ModelSet, Vec<Model>)> {
     let profile = match profile {
         Some(name) => name.parse::<Profile>().map_err(anyhow::Error::msg)?,
         None => Profile::Balanced,
@@ -154,7 +157,19 @@ fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(ModelSet, Vec<Mod
         }
         registry.push(m);
     }
-    Ok((set, registry))
+    Ok((profile, set, registry))
+}
+
+fn encode_options_for(profile: Profile, set: ModelSet, explicit_model: bool, v2: bool) -> EncodeOptions {
+    let mut opts = if profile.is_turbo() && !explicit_model {
+        EncodeOptions::with_profile(Profile::Turbo)
+    } else {
+        EncodeOptions::with_models(set)
+    };
+    if v2 {
+        opts.version = FormatVersion::V2;
+    }
+    opts
 }
 
 /// Reads a volume and the metadata that restores its original file, streaming
@@ -213,7 +228,8 @@ fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
 #[allow(clippy::print_stdout)]
 fn run(cli: Cli) -> Result<()> {
     let explicit_models = cli.profile.is_some() || !cli.model.is_empty();
-    let (set, registry) = models(cli.profile.as_deref(), &cli.model)?;
+    let (profile, set, registry) = models(cli.profile.as_deref(), &cli.model)?;
+    let base_encode = encode_options_for(profile, set.clone(), !cli.model.is_empty(), cli.v2);
     // Files named on the command line are trusted like the user's own: the
     // limit is that of Tomoz 0.1 and 0.2, which therefore decodes every
     // container they wrote.
@@ -222,7 +238,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Encode { input, output, slab, stripe, no_packing } => {
             let (volume, metadata) = read_volume(&input)?;
-            let options = EncodeOptions { slab, stripe, packing: !no_packing, ..EncodeOptions::with_models(set) };
+            let options = EncodeOptions { slab, stripe, packing: !no_packing, ..base_encode };
             let t = Instant::now();
             let bytes = tomoz_codec::encode_with_metadata(&volume, &metadata, &options)?;
             let secs = t.elapsed().as_secs_f64();
@@ -255,10 +271,17 @@ fn run(cli: Cli) -> Result<()> {
         Command::Info { input, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let h = tomoz_codec::inspect(&bytes)?;
-            let samples = u64::from(h.depth) * u64::from(h.height) * u64::from(h.width);
+            let samples = u64::from(h.depth) * u64::from(h.height) * u64::from(h.width) * u64::from(h.channels);
             let info = serde_json::json!({
                 "version": h.version,
-                "shape": [h.depth, h.height, h.width],
+                "shape": if h.channels == 1 {
+                    serde_json::json!([h.depth, h.height, h.width])
+                } else {
+                    serde_json::json!([h.depth, h.height, h.width, h.channels])
+                },
+                "channels": h.channels,
+                "predictor": h.predictor.as_str(),
+                "color_transform": h.color_transform.as_str(),
                 "bits": h.bits,
                 "signed": h.signed,
                 "value_offset": h.offset,
@@ -290,7 +313,7 @@ fn run(cli: Cli) -> Result<()> {
                 volume.raw_bytes() as f64 / 1e6 / t.elapsed().as_secs_f64()
             );
         }
-        Command::Dicom(cmd) => dicom(cmd, set, &registry, max_samples)?,
+        Command::Dicom(cmd) => dicom(cmd, base_encode, &registry, max_samples)?,
         Command::Serve { config, print_config } => {
             let config = tomoz_gateway::Config::load(config.as_deref(), std::env::vars())?;
             if print_config {
@@ -326,8 +349,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Bench { input, repeat, threads, json } => {
             let (volume, _) = read_volume(&input)?;
-            let kernel = set.three_d.network().kernel().name();
-            let options = EncodeOptions { threads, ..EncodeOptions::with_models(set) };
+            let kernel = if base_encode.predictor == Predictor::Turbo {
+                "turbo-rans4"
+            } else {
+                base_encode.models.three_d.network().kernel().name()
+            };
+            let options = EncodeOptions { threads, ..base_encode };
             let decode_options = DecodeOptions { threads, ..decode_options };
             let mut best_enc = f64::MAX;
             let mut best_dec = f64::MAX;
@@ -449,7 +476,7 @@ fn unpack_paths(names: &[&str]) -> Vec<PathBuf> {
 }
 
 #[allow(clippy::print_stdout)]
-fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model], max_samples: u64) -> Result<()> {
+fn dicom(cmd: DicomCommand, base_encode: EncodeOptions, registry: &[Model], max_samples: u64) -> Result<()> {
     let registry: Vec<Model> = registry.to_vec();
     match cmd {
         DicomCommand::Pack { inputs, output, zstd_level } => {
@@ -459,10 +486,7 @@ fn dicom(cmd: DicomCommand, set: ModelSet, registry: &[Model], max_samples: u64)
                 .map(|(n, p)| Ok((n.clone(), fs::read(p).with_context(|| format!("reading {}", p.display()))?)))
                 .collect::<Result<_>>()?;
             let refs: Vec<(String, &[u8])> = data.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();
-            let options = tomoz_archive::PackOptions {
-                zstd_level,
-                ..tomoz_archive::PackOptions::new(EncodeOptions::with_models(set))
-            };
+            let options = tomoz_archive::PackOptions { zstd_level, ..tomoz_archive::PackOptions::new(base_encode) };
             let t = Instant::now();
             let (bytes, report) = tomoz_archive::pack(&refs, &options)?;
             let secs = t.elapsed().as_secs_f64();

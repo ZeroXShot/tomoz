@@ -65,3 +65,4 @@ pub enum Error {
 
 pub(crate) const MAGIC: [u8; 4] = [0x89, b'T', b'Z', b'D'];
 pub(crate) const VERSION: u16 = 1;
+pub(crate) const VERSION_V2: u16 = 2;

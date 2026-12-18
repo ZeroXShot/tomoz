@@ -80,7 +80,9 @@ pub enum AuthMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionProfile {
-    /// Lightweight predictor for maximum throughput.
+    /// Analytical 3-D `TMZ2` predictor + 4-way rANS for maximum throughput.
+    Turbo,
+    /// Lightweight neural predictor for high throughput.
     Fast,
     /// Default TZ1 predictor (`48×48` MLP).
     #[default]
@@ -92,6 +94,7 @@ pub enum CompactionProfile {
 impl From<CompactionProfile> for tomoz_codec::Profile {
     fn from(p: CompactionProfile) -> Self {
         match p {
+            CompactionProfile::Turbo => Self::Turbo,
             CompactionProfile::Fast => Self::Fast,
             CompactionProfile::Balanced => Self::Balanced,
             CompactionProfile::Max => Self::Max,
@@ -332,12 +335,21 @@ mod tests {
         assert!(Config::load(Some(&file), []).is_err());
         assert!(Config::load(None, []).is_err(), "sigv4 without credentials");
         assert!(Config::load(None, [("TOMOZ__AUTH__MODE".to_owned(), "none".to_owned())]).is_ok());
+        let turbo = Config::load(
+            None,
+            [
+                ("TOMOZ__AUTH__MODE".to_owned(), "none".to_owned()),
+                ("TOMOZ__COMPACTION__PROFILE".to_owned(), "turbo".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(turbo.compaction.profile, CompactionProfile::Turbo);
         assert!(
             Config::load(
                 None,
                 [
                     ("TOMOZ__AUTH__MODE".to_owned(), "none".to_owned()),
-                    ("TOMOZ__COMPACTION__PROFILE".to_owned(), "turbo".to_owned()),
+                    ("TOMOZ__COMPACTION__PROFILE".to_owned(), "bogus".to_owned()),
                 ]
             )
             .is_err()

@@ -275,3 +275,94 @@ fn long_series_stream_in_order_across_rebuild_batches() {
     assert!(matches!(stopped, Err(tomoz_archive::Error::Corrupt("stop"))), "{stopped:?}");
     assert_eq!(order, (0..37).collect::<Vec<_>>());
 }
+
+fn rgb_dicom(series: &str, instance: usize, frames: u16, planar: u16, bits: u16) -> Vec<u8> {
+    file("1.2.840.10008.1.2.1", |d| {
+        d.el(0x0008, 0x0018, b"UI", format!("1.2.9.{series}.{instance}").as_bytes())
+            .el(0x0008, 0x0060, b"CS", b"US")
+            .el(0x0020, 0x000E, b"UI", series.as_bytes())
+            .el(0x0020, 0x0013, b"IS", instance.to_string().as_bytes())
+            .us(0x0028, 0x0002, 3)
+            .el(0x0028, 0x0004, b"CS", b"RGB")
+            .us(0x0028, 0x0006, planar);
+        if frames > 1 {
+            d.el(0x0028, 0x0008, b"IS", frames.to_string().as_bytes());
+        }
+        let rows = 18usize;
+        let cols = 22usize;
+        d.us(0x0028, 0x0010, rows as u16)
+            .us(0x0028, 0x0011, cols as u16)
+            .us(0x0028, 0x0100, bits)
+            .us(0x0028, 0x0101, bits)
+            .us(0x0028, 0x0102, bits - 1)
+            .us(0x0028, 0x0103, 0);
+        let max_v = (1u32 << bits) - 1;
+        let mut px = Vec::new();
+        for f in 0..usize::from(frames) {
+            let rgb_px: Vec<[u16; 3]> = (0..rows * cols)
+                .map(|p| {
+                    let y = p / cols;
+                    let x = p % cols;
+                    let base = ((x * 7 + y * 5 + f * 13 + instance * 3) as u32) % (max_v / 2 + 1);
+                    let r = (base + 20).min(max_v) as u16;
+                    let g = (base + 5).min(max_v) as u16;
+                    let b = base as u16;
+                    [r, g, b]
+                })
+                .collect();
+            let push_cell = |out: &mut Vec<u8>, v: u16| {
+                if bits == 8 {
+                    out.push(v as u8);
+                } else {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            };
+            if planar == 0 {
+                for rgb in &rgb_px {
+                    for &c in rgb {
+                        push_cell(&mut px, c);
+                    }
+                }
+            } else {
+                for ch in 0..3 {
+                    for rgb in &rgb_px {
+                        push_cell(&mut px, rgb[ch]);
+                    }
+                }
+            }
+        }
+        d.el(0x7FE0, 0x0010, if bits == 8 { b"OB" } else { b"OW" }, &px);
+    })
+}
+
+#[test]
+fn rgb_dicom_instances_are_coded_with_ycocgr_and_restored_byte_exact() {
+    let files = vec![
+        ("us/interleaved_0.dcm".into(), rgb_dicom("8.1", 0, 1, 0, 8)),
+        ("us/interleaved_1.dcm".into(), rgb_dicom("8.1", 1, 1, 0, 8)),
+        ("us/planar_mf.dcm".into(), rgb_dicom("8.2", 0, 3, 1, 8)),
+        ("histo/rgb16.dcm".into(), rgb_dicom("8.3", 0, 1, 0, 16)),
+        ("ct/gray.dcm".into(), ct_slice("8.4", 0, 0.0, 1, false)),
+    ];
+    let (bytes, report) = pack_and_restore(&files);
+    assert_eq!(report.coded, 5, "all RGB and grayscale DICOM instances should be coded");
+    assert!(report.stored.is_empty(), "none should fall back to zstd: {:?}", report.stored);
+    // Archive uses v2 because it holds color instances; 8-bit RGB stacks use TMZ2 YCoCg-R.
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 2);
+    let archive = Archive::open(&bytes).unwrap();
+    let mut saw_ycocgr = false;
+    let mut saw_rgb16 = false;
+    for i in 0..archive.stack_count() {
+        let h = tomoz_codec::inspect(archive.stack(i)).unwrap();
+        if h.channels == 3 && h.bits == 8 {
+            assert_eq!(h.version, 2);
+            assert_eq!(h.color_transform, tomoz_codec::ColorTransform::YCoCgR);
+            saw_ycocgr = true;
+        } else if h.channels == 3 && h.bits == 16 {
+            assert_eq!(h.version, 2);
+            assert_eq!(h.color_transform, tomoz_codec::ColorTransform::None);
+            saw_rgb16 = true;
+        }
+    }
+    assert!(saw_ycocgr && saw_rgb16);
+}

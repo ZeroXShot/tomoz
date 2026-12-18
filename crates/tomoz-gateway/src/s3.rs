@@ -31,7 +31,9 @@ pub struct Gateway {
     /// Memory for request bodies, in units of [`BODY_UNIT`] bytes.
     body_budget: tokio::sync::Semaphore,
     body_units: u32,
-    /// Until when (milliseconds since the epoch) the last successful health
+    /// Monotonic start instant for health-check caching.
+    started_at: Instant,
+    /// Until when (milliseconds since `started_at`) the last successful health
     /// check is reused.
     healthy_until: AtomicU64,
 }
@@ -57,6 +59,7 @@ impl Gateway {
             requests: AtomicU64::new(0),
             body_budget: tokio::sync::Semaphore::new(body_units as usize),
             body_units,
+            started_at: Instant::now(),
             healthy_until: AtomicU64::new(0),
         }
     }
@@ -78,14 +81,15 @@ impl Gateway {
     /// Whether the index is reachable; a success is reused for one second so
     /// that frequent probes do not each occupy a blocking thread.
     async fn healthy(&self) -> bool {
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
         if now_ms < self.healthy_until.load(Ordering::Relaxed) {
             return true;
         }
         let store = self.store.clone();
         let ok = tokio::task::spawn_blocking(move || store.healthy()).await.unwrap_or(false);
         if ok {
-            self.healthy_until.store(now_ms + 1000, Ordering::Relaxed);
+            let until = self.started_at.elapsed().as_millis() as u64;
+            self.healthy_until.store(until.saturating_add(1000), Ordering::Relaxed);
         }
         ok
     }
@@ -275,14 +279,16 @@ where
         ));
     }
     let mut limited = std::pin::pin!(Limited::new(body, limit));
-    // The declared length is reserved in the body budget and below the
-    // limit: allocating it at once avoids growing (and copying) the buffer.
+    // Cap eager pre-allocation so a client lying about `Content-Length` cannot
+    // commit gigabytes of memory before sending bytes, while still avoiding
+    // reallocations for typical objects up to 16 MiB.
     let mut out = Vec::new();
-    if out.try_reserve_exact(declared_len.unwrap_or(0)).is_err() {
+    if out.try_reserve_exact(declared_len.unwrap_or(0).min(16 << 20)).is_err() {
         return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."));
     }
+    let mut deadline = tokio::time::Instant::now() + BODY_IDLE_TIMEOUT;
     loop {
-        let next = tokio::time::timeout(BODY_IDLE_TIMEOUT, limited.as_mut().frame()).await.map_err(|_| {
+        let next = tokio::time::timeout_at(deadline, limited.as_mut().frame()).await.map_err(|_| {
             S3Error::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "RequestTimeout",
@@ -293,6 +299,9 @@ where
             None => return Ok(out),
             Some(Ok(frame)) => {
                 if let Ok(mut data) = frame.into_data() {
+                    if data.has_remaining() {
+                        deadline = tokio::time::Instant::now() + BODY_IDLE_TIMEOUT;
+                    }
                     while data.has_remaining() {
                         let chunk = data.chunk();
                         out.extend_from_slice(chunk);

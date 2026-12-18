@@ -313,12 +313,23 @@ fn a_lost_index_never_deletes_the_data() {
     let err = Store::open(&options(dir.path()), models(), Arc::new(Metrics::default())).err().unwrap();
     assert!(matches!(err, StoreError::Inconsistent(_)), "{err}");
     assert!(err.to_string().contains("was missing"), "{err}");
+    assert!(!dir.path().join("index.sqlite").exists(), "refused start does not create an empty index");
     assert_eq!(count_files(), 5, "nothing deleted");
-    // The refused start left an empty index behind: a second start is
-    // refused too, since that index refers to none of the files.
+    // An explicitly created empty index with no buckets is refused too.
+    std::fs::File::create(dir.path().join("index.sqlite")).unwrap();
     let err = Store::open(&options(dir.path()), models(), Arc::new(Metrics::default())).err().unwrap();
     assert!(err.to_string().contains("refers to none of them"), "{err}");
     assert_eq!(count_files(), 5, "nothing deleted");
+    // A store with an existing bucket cleans up a leftover file from an interrupted put/delete.
+    let live = tempfile::tempdir().unwrap();
+    {
+        let store = open(live.path());
+        store.create_bucket("b01").unwrap();
+    }
+    std::fs::create_dir_all(live.path().join("raw/ab")).unwrap();
+    std::fs::write(live.path().join("raw/ab/abcdef"), b"leftover").unwrap();
+    assert!(Store::open(&options(live.path()), models(), Arc::new(Metrics::default())).is_ok());
+    assert!(!live.path().join("raw/ab/abcdef").exists());
     // An empty data directory starts as before.
     let empty = tempfile::tempdir().unwrap();
     assert!(Store::open(&options(empty.path()), models(), Arc::new(Metrics::default())).is_ok());

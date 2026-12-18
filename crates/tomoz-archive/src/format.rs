@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use tomoz_codec::{DecodeOptions, ModelRegistry, Volume};
 use tomoz_dicom::{BitConvention, PixelLayout, Samples};
 
-use crate::{Error, MAGIC, VERSION};
+use crate::{Error, MAGIC, VERSION, VERSION_V2};
 
 pub(crate) const FIXED: usize = 72;
 /// Largest decompressed metadata accepted (a guard against zstd bombs).
@@ -93,6 +93,7 @@ impl InstanceEntry {
                 let irregular = if *convention == BitConvention::Irregular {
                     u64::from(layout.rows)
                         .checked_mul(u64::from(layout.columns))?
+                        .checked_mul(u64::from(layout.samples_per_pixel))?
                         .checked_mul(u64::from(layout.frames))?
                         .checked_mul(2)?
                 } else {
@@ -120,7 +121,10 @@ impl InstanceEntry {
                 out.extend_from_slice(&length.to_le_bytes());
             }
             InstanceKind::Coded { stack, first_slice, layout, convention, meta_offset, prefix, suffix, trailing } => {
-                out.push(1);
+                // Tag 1 keeps grayscale archives 100 % bit-identical to TMZD v1;
+                // tag 2 (in TMZD v2) carries multi-sample RGB layout metadata.
+                let is_color = layout.samples_per_pixel != 1 || layout.planar_configuration != 0;
+                out.push(if is_color { 2 } else { 1 });
                 out.extend_from_slice(&stack.to_le_bytes());
                 out.extend_from_slice(&first_slice.to_le_bytes());
                 out.extend_from_slice(&layout.frames.to_le_bytes());
@@ -138,6 +142,9 @@ impl InstanceEntry {
                         BitConvention::Irregular => 2,
                     },
                 ]);
+                if is_color {
+                    out.extend_from_slice(&[layout.samples_per_pixel, layout.planar_configuration]);
+                }
                 out.extend_from_slice(&meta_offset.to_le_bytes());
                 out.extend_from_slice(&prefix.to_le_bytes());
                 out.extend_from_slice(&suffix.to_le_bytes());
@@ -146,24 +153,35 @@ impl InstanceEntry {
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+    fn read(r: &mut Reader<'_>, archive_version: u16) -> Result<Self, Error> {
         let size = r.u64()?;
         let sha256: [u8; 32] = r.take(32)?.try_into().map_err(|_| Error::Corrupt("instance digest"))?;
         let name_len = usize::from(r.u16()?);
         let name = String::from_utf8_lossy(r.take(name_len)?).into_owned();
         let kind = match r.u8()? {
             0 => InstanceKind::Stored { offset: r.u64()?, length: r.u64()? },
-            1 => {
+            tag @ (1 | 2) => {
+                if tag == 2 && archive_version < VERSION_V2 {
+                    return Err(Error::Corrupt("color instance in v1 archive"));
+                }
                 let stack = r.u32()?;
                 let first_slice = r.u32()?;
                 let frames = r.u32()?;
                 let rows = r.u32()?;
                 let columns = r.u32()?;
                 let b = r.take(6)?;
+                let (samples_per_pixel, planar_configuration) = if tag == 2 {
+                    let c = r.take(2)?;
+                    (c[0], c[1])
+                } else {
+                    (1u8, 0u8)
+                };
                 let layout = PixelLayout {
                     rows,
                     columns,
                     frames,
+                    samples_per_pixel,
+                    planar_configuration,
                     bits_allocated: b[0],
                     bits_stored: b[1],
                     high_bit: b[2],
@@ -172,11 +190,15 @@ impl InstanceEntry {
                 };
                 let addressable = u64::from(rows)
                     .checked_mul(u64::from(columns))
+                    .and_then(|n| n.checked_mul(u64::from(layout.samples_per_pixel)))
                     .and_then(|n| n.checked_mul(u64::from(frames)))
                     .and_then(|n| n.checked_mul(u64::from(layout.bits_allocated / 8)))
                     .and_then(|n| usize::try_from(n).ok())
                     .is_some_and(|n| isize::try_from(n).is_ok());
-                let valid = matches!(layout.bits_allocated, 8 | 16)
+                let spp_ok = (samples_per_pixel == 1 && planar_configuration == 0)
+                    || (samples_per_pixel == 3 && planar_configuration <= 1 && !layout.signed);
+                let valid = spp_ok
+                    && matches!(layout.bits_allocated, 8 | 16)
                     && layout.bits_stored >= 1
                     && layout.bits_stored <= layout.bits_allocated
                     && layout.high_bit < layout.bits_allocated
@@ -262,7 +284,7 @@ impl<'a> Archive<'a> {
         }
         let mut r = Reader { bytes, pos: 4 };
         let version = r.u16()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_V2 {
             return Err(Error::Unsupported(format!("archive version {version}")));
         }
         if r.u16()? != 0 {
@@ -291,7 +313,7 @@ impl<'a> Archive<'a> {
         let mut tr = Reader { bytes: table_bytes, pos: 0 };
         let mut instances = Vec::with_capacity(instance_count.min(1 << 20));
         for _ in 0..instance_count {
-            instances.push(InstanceEntry::read(&mut tr)?);
+            instances.push(InstanceEntry::read(&mut tr, version)?);
         }
         if tr.pos != table_bytes.len() {
             return Err(Error::Corrupt("instance table length"));
@@ -543,7 +565,10 @@ impl<'a> Archive<'a> {
             InstanceKind::Coded { layout, convention, meta_offset, prefix, suffix, trailing, .. } => {
                 let (volume, range) = pixels.ok_or(Error::Corrupt("coded instance without pixel data"))?;
                 let frame = layout.frame_samples();
-                if volume.height() != layout.rows as usize || volume.width() != layout.columns as usize {
+                if volume.height() != layout.rows as usize
+                    || volume.width() != layout.columns as usize
+                    || volume.channels() != usize::from(layout.samples_per_pixel)
+                {
                     return Err(Error::Corrupt("instance geometry does not match its stack"));
                 }
                 if range.len() != layout.frames as usize || range.end > volume.depth() {

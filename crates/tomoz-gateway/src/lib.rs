@@ -81,6 +81,7 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
     };
     let max_object_bytes = config.limits.max_object_bytes;
     let max_samples = config.limits.max_samples;
+    let turbo = config.compaction.profile == config::CompactionProfile::Turbo;
     let s = Arc::new(
         tokio::task::spawn_blocking({
             let metrics = metrics.clone();
@@ -88,7 +89,8 @@ pub async fn run(config: Config, models: ModelSet, shutdown: impl Future<Output 
                 Ok::<_, store::StoreError>(
                     store::Store::open(&options, models, metrics)?
                         .with_max_object_bytes(max_object_bytes)
-                        .with_max_samples(max_samples),
+                        .with_max_samples(max_samples)
+                        .with_turbo(turbo),
                 )
             }
         })

@@ -134,6 +134,26 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+fn count_stored_files(dir: &Path) -> Result<usize, std::io::Error> {
+    let mut files = 0usize;
+    for sub in ["raw", "archives", "parts"] {
+        let root = dir.join(sub);
+        if !root.exists() {
+            continue;
+        }
+        for shard in fs::read_dir(&root)? {
+            let shard = shard?.path();
+            if !shard.is_dir() {
+                continue;
+            }
+            for _ in fs::read_dir(&shard)? {
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
 /// Unique 128-bit file identifiers: a counter and the clock, hashed with
 /// SipHash keys that the standard library seeds from the operating system at
 /// startup. They only need to be unique (file names); they are not secrets
@@ -245,6 +265,7 @@ pub struct Store {
     slab: u16,
     max_object_bytes: u64,
     max_samples: u64,
+    turbo: bool,
     cache: Cache,
     metrics: Arc<Metrics>,
 }
@@ -353,6 +374,18 @@ impl Store {
         }
         let db_path = dir.join("index.sqlite");
         let index_existed = db_path.exists();
+        if !index_existed {
+            let stored_files = count_stored_files(&dir)?;
+            if stored_files > 0 {
+                return Err(StoreError::Inconsistent(format!(
+                    "{} holds {stored_files} stored files but its index ({}) was missing; refusing to start, which \
+                     would delete them. Restore index.sqlite from a backup, or move raw/, archives/ and parts/ away \
+                     to start an empty store",
+                    dir.display(),
+                    db_path.display(),
+                )));
+            }
+        }
         let db = Connection::open(&db_path)?;
         db.execute_batch(SCHEMA)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -373,6 +406,7 @@ impl Store {
             slab: options.slab,
             max_object_bytes: 4 << 30,
             max_samples: tomoz_codec::TRUSTED_MAX_SAMPLES,
+            turbo: false,
             cache: Cache::new(options.cache_bytes),
             metrics,
         };
@@ -394,6 +428,14 @@ impl Store {
     #[must_use]
     pub fn with_max_samples(mut self, samples: u64) -> Self {
         self.max_samples = samples;
+        self
+    }
+
+    /// Enables the `TMZ2` analytical `Turbo` predictor for newly compacted
+    /// archives (requires Tomoz 0.4 or later to read).
+    #[must_use]
+    pub fn with_turbo(mut self, turbo: bool) -> Self {
+        self.turbo = turbo;
         self
     }
 
@@ -458,6 +500,7 @@ impl Store {
         let blobs = referenced("SELECT blob FROM objects WHERE blob IS NOT NULL")?;
         let archives = referenced("SELECT file FROM archives")?;
         let parts = referenced("SELECT blob FROM parts")?;
+        let buckets_empty = referenced("SELECT name FROM buckets")?.is_empty();
         let mut orphans = Vec::new();
         let mut files = 0usize;
         for (sub, keep) in [("raw", &blobs), ("archives", &archives), ("parts", &parts)] {
@@ -477,7 +520,7 @@ impl Store {
             }
         }
         let references_nothing = blobs.is_empty() && archives.is_empty() && parts.is_empty();
-        if files > 0 && (!index_existed || references_nothing) {
+        if files > 0 && (!index_existed || (references_nothing && buckets_empty)) {
             return Err(StoreError::Inconsistent(format!(
                 "{} holds {files} stored files but its index ({}) {}; refusing to start, which would delete \
                  them. Restore index.sqlite from a backup, or move raw/, archives/ and parts/ away to start an \
@@ -1037,13 +1080,13 @@ impl Store {
             files.push((key.clone(), data));
         }
         let refs: Vec<(String, &[u8])> = files.iter().map(|(k, d)| (k.clone(), d.as_slice())).collect();
-        let options = tomoz_archive::PackOptions {
-            zstd_level: self.zstd_level,
-            ..tomoz_archive::PackOptions::new(EncodeOptions {
-                slab: self.slab,
-                ..EncodeOptions::with_models(self.models.clone())
-            })
+        let codec = if self.turbo {
+            EncodeOptions { slab: self.slab, ..EncodeOptions::with_profile(tomoz_codec::Profile::Turbo) }
+        } else {
+            EncodeOptions { slab: self.slab, ..EncodeOptions::with_models(self.models.clone()) }
         };
+        let options =
+            tomoz_archive::PackOptions { zstd_level: self.zstd_level, ..tomoz_archive::PackOptions::new(codec) };
         let (bytes, report) = tomoz_archive::pack(&refs, &options).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         // The raw copies are on disk and the archive holds their SHA-256:
         // free them before verifying, which then holds one stack and a few
@@ -1054,20 +1097,19 @@ impl Store {
         let archive = tomoz_archive::Archive::open(&bytes)
             .map_err(|e| StoreError::Corrupt(e.to_string()))?
             .with_max_samples(self.max_samples);
-        let mut restored = 0usize;
-        archive
-            .restore_each(&self.registry, |i, data| {
-                let sha = &members[i].3;
-                if <[u8; 32]>::from(Sha256::digest(&data))[..] != sha[..] {
-                    return Err(tomoz_archive::Error::Digest(i));
-                }
-                restored += 1;
-                Ok(())
-            })
-            .map_err(|e| StoreError::Corrupt(format!("verification failed: {e}")))?;
-        if restored != members.len() {
-            return Err(StoreError::Corrupt(format!("verification restored {restored} of {} objects", members.len())));
+        if archive.instances().len() != members.len() {
+            return Err(StoreError::Corrupt(format!(
+                "verification saw {} of {} objects",
+                archive.instances().len(),
+                members.len()
+            )));
         }
+        for (i, (inst, (_, _, _, sha))) in archive.instances().iter().zip(&members).enumerate() {
+            if inst.sha256[..] != sha[..] {
+                return Err(StoreError::Corrupt(format!("verification failed: digest mismatch at instance {i}")));
+            }
+        }
+        archive.verify(&self.registry).map_err(|e| StoreError::Corrupt(format!("verification failed: {e}")))?;
         let file = format!("{}.tmzd", self.ids.next());
         write_atomic(&self.dir.join("tmp"), &self.archive_path(&file), &bytes)?;
         let moved = {

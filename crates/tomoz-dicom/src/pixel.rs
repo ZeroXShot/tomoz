@@ -34,7 +34,7 @@ pub enum BitConvention {
     Irregular,
 }
 
-/// Geometry and bit layout of native (uncompressed) grayscale pixel data.
+/// Geometry and bit layout of native (uncompressed) grayscale or RGB pixel data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelLayout {
     /// Rows per frame.
@@ -43,7 +43,13 @@ pub struct PixelLayout {
     pub columns: u32,
     /// Number of frames.
     pub frames: u32,
-    /// Bits per pixel cell: 8 or 16.
+    /// Samples per pixel (`1` for grayscale, `3` for RGB).
+    pub samples_per_pixel: u8,
+    /// Planar configuration for multi-sample images (`0`: pixel-interleaved
+    /// `RGBRGB...`; `1`: plane-interleaved `RRR...GGG...BBB...`). Always `0`
+    /// for grayscale.
+    pub planar_configuration: u8,
+    /// Bits per sample cell: 8 or 16.
     pub bits_allocated: u8,
     /// Bits of the stored value: 1 to `bits_allocated`.
     pub bits_stored: u8,
@@ -74,15 +80,35 @@ pub struct Samples {
 impl PixelLayout {
     /// The layout described by `a`, for a data set encoded with `encoding`.
     ///
+    /// Accepts 1-sample grayscale (8- or 16-bit, signed or unsigned) and
+    /// 3-sample unsigned `RGB` (8- or 16-bit, pixel- or plane-interleaved).
+    ///
     /// # Errors
     ///
     /// [`LayoutError::Missing`] if an attribute without a default is absent and
-    /// [`LayoutError::Unsupported`] for layouts other than one-sample 8- or
-    /// 16-bit cells.
+    /// [`LayoutError::Unsupported`] for other pixel layouts.
     pub fn from_attributes(a: &Attributes, encoding: DatasetEncoding) -> Result<Self, LayoutError> {
-        if a.samples_per_pixel.unwrap_or(1) != 1 {
-            return Err(LayoutError::Unsupported("more than one sample per pixel"));
-        }
+        let spp = a.samples_per_pixel.unwrap_or(1);
+        let signed = a.pixel_representation == Some(1);
+        let (samples_per_pixel, planar_configuration) = match spp {
+            1 => (1u8, 0u8),
+            3 => {
+                let is_rgb =
+                    a.photometric_interpretation.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("RGB"));
+                if !is_rgb {
+                    return Err(LayoutError::Unsupported("non-RGB colour photometric interpretation"));
+                }
+                if signed {
+                    return Err(LayoutError::Unsupported("signed RGB pixel data"));
+                }
+                let planar = a.planar_configuration.unwrap_or(0);
+                if planar > 1 {
+                    return Err(LayoutError::Unsupported("unknown planar configuration"));
+                }
+                (3u8, planar as u8)
+            }
+            _ => return Err(LayoutError::Unsupported("unsupported samples per pixel")),
+        };
         let rows = u32::from(a.rows.ok_or(LayoutError::Missing("Rows"))?);
         let columns = u32::from(a.columns.ok_or(LayoutError::Missing("Columns"))?);
         let bits_allocated = a.bits_allocated.ok_or(LayoutError::Missing("BitsAllocated"))?;
@@ -102,7 +128,8 @@ impl PixelLayout {
         // Declared sizes are untrusted: the byte count must be addressable
         // (usize is 32 bits on WebAssembly) so that it cannot overflow later.
         let bytes = u64::from(rows * columns)
-            .checked_mul(u64::from(frames))
+            .checked_mul(u64::from(samples_per_pixel))
+            .and_then(|n| n.checked_mul(u64::from(frames)))
             .and_then(|n| n.checked_mul(u64::from(bits_allocated / 8)))
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| isize::try_from(n).is_ok());
@@ -113,18 +140,26 @@ impl PixelLayout {
             rows,
             columns,
             frames,
+            samples_per_pixel,
+            planar_configuration,
             bits_allocated: bits_allocated as u8,
             bits_stored: bits_stored as u8,
             high_bit: high_bit as u8,
-            signed: a.pixel_representation == Some(1),
+            signed,
             big_endian: encoding == DatasetEncoding::ExplicitBig,
         })
     }
 
-    /// Number of samples per frame.
+    /// Whether this layout holds 3-channel RGB pixels.
+    #[must_use]
+    pub fn is_rgb(&self) -> bool {
+        self.samples_per_pixel == 3
+    }
+
+    /// Number of sample cells per frame (`rows × columns × samples_per_pixel`).
     #[must_use]
     pub fn frame_samples(&self) -> usize {
-        self.rows as usize * self.columns as usize
+        self.rows as usize * self.columns as usize * usize::from(self.samples_per_pixel)
     }
 
     /// Number of samples in all frames.
@@ -194,7 +229,28 @@ impl PixelLayout {
         }
     }
 
+    /// Maps logical sample index `i` (interleaved `R, G, B` order for RGB) to
+    /// its physical cell index in the DICOM Pixel Data element.
+    #[inline]
+    fn physical_cell_index(&self, i: usize) -> usize {
+        if self.samples_per_pixel == 3 && self.planar_configuration == 1 {
+            let pixels_per_frame = self.rows as usize * self.columns as usize;
+            let frame_cells = pixels_per_frame * 3;
+            let frame = i / frame_cells;
+            let rem = i % frame_cells;
+            let px = rem / 3;
+            let ch = rem % 3;
+            frame * frame_cells + ch * pixels_per_frame + px
+        } else {
+            i
+        }
+    }
+
     /// Splits the value of a native Pixel Data element into samples.
+    ///
+    /// For 3-channel RGB (`planar_configuration` 0 or 1), `Samples::values` is
+    /// always returned in pixel-interleaved `[R, G, B, ...]` order;
+    /// [`Self::reconstruct`] restores the original planar layout byte for byte.
     ///
     /// # Errors
     ///
@@ -209,7 +265,7 @@ impl PixelLayout {
         let mut zero = true;
         let mut sign = self.signed;
         for i in 0..n {
-            let cell = self.read_cell(value, i);
+            let cell = self.read_cell(value, self.physical_cell_index(i));
             let v = self.decode(cell);
             zero &= cell == self.encode_zero(v);
             sign &= cell == self.encode_sign(v);
@@ -220,8 +276,11 @@ impl PixelLayout {
         } else if sign {
             (BitConvention::SignExtend, None)
         } else {
-            let plane =
-                values.iter().enumerate().map(|(i, &v)| self.read_cell(value, i) ^ self.encode_zero(v)).collect();
+            let plane = values
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| self.read_cell(value, self.physical_cell_index(i)) ^ self.encode_zero(v))
+                .collect();
             (BitConvention::Irregular, Some(plane))
         };
         Ok(Samples { values, convention, irregular, trailing: value[len..].to_vec() })
@@ -245,18 +304,37 @@ impl PixelLayout {
             }
             _ => None,
         };
-        for (i, &v) in samples.values.iter().enumerate() {
-            let cell = match samples.convention {
-                BitConvention::Zero => self.encode_zero(v),
-                BitConvention::SignExtend => self.encode_sign(v),
-                BitConvention::Irregular => self.encode_zero(v) ^ plane.map_or(0, |p| p[i]),
-            };
+        let write_cell = |out: &mut Vec<u8>, cell: u16| {
             if self.bits_allocated == 8 {
                 out.push(cell as u8);
             } else if self.big_endian {
                 out.extend_from_slice(&cell.to_be_bytes());
             } else {
                 out.extend_from_slice(&cell.to_le_bytes());
+            }
+        };
+        let cell_at = |i: usize| -> u16 {
+            let v = samples.values[i];
+            match samples.convention {
+                BitConvention::Zero => self.encode_zero(v),
+                BitConvention::SignExtend => self.encode_sign(v),
+                BitConvention::Irregular => self.encode_zero(v) ^ plane.map_or(0, |p| p[i]),
+            }
+        };
+        if self.samples_per_pixel == 3 && self.planar_configuration == 1 {
+            let pixels_per_frame = self.rows as usize * self.columns as usize;
+            let frame_cells = pixels_per_frame * 3;
+            for f in 0..self.frames as usize {
+                let base = f * frame_cells;
+                for ch in 0..3 {
+                    for px in 0..pixels_per_frame {
+                        write_cell(&mut out, cell_at(base + px * 3 + ch));
+                    }
+                }
+            }
+        } else {
+            for i in 0..samples.values.len() {
+                write_cell(&mut out, cell_at(i));
             }
         }
         out.extend_from_slice(&samples.trailing);
@@ -270,7 +348,41 @@ mod tests {
     use proptest::prelude::*;
 
     fn layout(bits_allocated: u8, bits_stored: u8, high_bit: u8, signed: bool, big_endian: bool) -> PixelLayout {
-        PixelLayout { rows: 3, columns: 5, frames: 2, bits_allocated, bits_stored, high_bit, signed, big_endian }
+        PixelLayout {
+            rows: 3,
+            columns: 5,
+            frames: 2,
+            samples_per_pixel: 1,
+            planar_configuration: 0,
+            bits_allocated,
+            bits_stored,
+            high_bit,
+            signed,
+            big_endian,
+        }
+    }
+
+    #[test]
+    fn rgb_interleaved_and_planar_roundtrip() {
+        for planar in [0u8, 1u8] {
+            let l = PixelLayout {
+                rows: 3,
+                columns: 4,
+                frames: 2,
+                samples_per_pixel: 3,
+                planar_configuration: planar,
+                bits_allocated: 8,
+                bits_stored: 8,
+                high_bit: 7,
+                signed: false,
+                big_endian: false,
+            };
+            let mut bytes: Vec<u8> = (0..2 * 3 * 4 * 3).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+            bytes.push(0); // odd-length DICOM padding byte
+            let s = l.extract(&bytes).unwrap();
+            assert_eq!(s.values.len(), 2 * 3 * 4 * 3);
+            assert_eq!(l.reconstruct(&s), bytes);
+        }
     }
 
     fn cells_to_bytes(l: &PixelLayout, cells: &[u16]) -> Vec<u8> {

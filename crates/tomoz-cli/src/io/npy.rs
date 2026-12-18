@@ -43,12 +43,17 @@ pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
     let shape_text = &after_open[..close];
     let shape: Vec<usize> =
         shape_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::parse).collect::<Result<_, _>>()?;
-    let (depth, height, width) = match shape[..] {
-        [h, w] => (1, h, w),
-        [z, h, w] => (z, h, w),
-        _ => bail!("expected a 2-D or 3-D array, got shape {shape:?}"),
+    let (depth, height, width, channels) = match shape[..] {
+        [h, w] => (1, h, w, 1usize),
+        [z, h, w] => (z, h, w, 1),
+        [z, h, w, 3] => (z, h, w, 3),
+        _ => bail!("expected a 2-D (H, W), 3-D (Z, H, W) or 4-D RGB (Z, H, W, 3) array, got shape {shape:?}"),
     };
-    let n = depth.checked_mul(height).and_then(|v| v.checked_mul(width)).context("array dimensions overflow")?;
+    let n = depth
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .and_then(|v| v.checked_mul(channels))
+        .context("array dimensions overflow")?;
     let descr = descr.trim_matches(|c| c == '\'' || c == '"');
     let (bits, signed, big): (u8, bool, bool) = match descr {
         "|u1" | "<u1" | "u1" => (8, false, false),
@@ -62,6 +67,9 @@ pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
     let mut buf = [0u8; 65536];
     let mut remaining = n;
     if signed {
+        if channels == 3 {
+            bail!("RGB .npy arrays must be unsigned (uint8 or uint16)");
+        }
         let mut samples = Vec::new();
         samples.try_reserve_exact(n).context("cannot allocate volume samples")?;
         if bits == 8 {
@@ -108,7 +116,11 @@ pub fn read_reader<R: Read>(mut r: R) -> Result<Volume> {
                 remaining -= take;
             }
         }
-        Ok(Volume::from_u16_vec(depth, height, width, bits, samples)?)
+        if channels == 3 {
+            Ok(Volume::from_u16_rgb(depth, height, width, bits, samples)?)
+        } else {
+            Ok(Volume::from_u16_vec(depth, height, width, bits, samples)?)
+        }
     }
 }
 
@@ -132,10 +144,10 @@ pub fn write_writer<W: Write>(v: &Volume, mut w: W) -> Result<()> {
         (false, false) => "<u2",
         (false, true) => "<i2",
     };
-    let shape = if v.depth() == 1 {
-        format!("({}, {})", v.height(), v.width())
-    } else {
-        format!("({}, {}, {})", v.depth(), v.height(), v.width())
+    let shape = match (v.depth(), v.is_rgb()) {
+        (1, false) => format!("({}, {})", v.height(), v.width()),
+        (d, false) => format!("({d}, {}, {})", v.height(), v.width()),
+        (d, true) => format!("({d}, {}, {}, 3)", v.height(), v.width()),
     };
     let mut header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
     // Pad so that the data starts on a 64-byte boundary, ending with '\n'.
