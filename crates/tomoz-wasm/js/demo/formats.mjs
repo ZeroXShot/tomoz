@@ -296,12 +296,13 @@ export async function parseNifti(bytes) {
  * Series Instance UID, sorts slices in anatomical order (`slicePosition` ->
  * `instanceNumber` -> filename), and stacks them into a Tomoz volume.
  */
-export function stackDicomFiles(files, tomoz) {
+export function stackDicomFiles(files, tomoz, onProgress = null) {
   if (!files || files.length === 0) throw new Error("no DICOM files provided");
   const parsed = [];
   let nonDicomSkipped = 0;
   let lastErr = null;
-  for (const file of files) {
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
     try {
       const item = tomoz.parseDicom(file.bytes);
       parsed.push({ name: file.name, ...item });
@@ -309,6 +310,9 @@ export function stackDicomFiles(files, tomoz) {
       lastErr = e;
       if (files.length === 1) throw e;
       nonDicomSkipped++;
+    }
+    if (onProgress && ((i + 1) % 8 === 0 || i + 1 === files.length)) {
+      onProgress(i + 1, files.length);
     }
   }
   if (parsed.length === 0) {

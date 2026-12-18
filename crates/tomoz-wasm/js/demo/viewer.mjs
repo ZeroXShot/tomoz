@@ -1,33 +1,88 @@
 // The demo viewer: opens a Tomoz container — or compresses DICOM (.dcm /
 // folders), NIfTI-1 (.nii / .nii.gz), NumPy (.npy) or a synthetic phantom —
-// entirely in the browser, renders grayscale and RGB slices with tile-level
-// random access, and verifies decoded samples against the header SHA-256.
+// entirely in the browser, renders grayscale and RGB slices with zero-copy
+// WASM tile random access, background adjacent-slab prefetching, and full
+// SHA-256 verification.
 
 import { colors, ditherTile, lamp, tileMap, wordmark } from "./pixel.mjs";
 
 const $ = (id) => document.getElementById(id);
-const worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
-const pending = new Map();
-let nextId = 1;
 
-worker.onmessage = ({ data: { id, result, error } }) => {
-  const p = pending.get(id);
-  pending.delete(id);
-  if (error) p.reject(new Error(error));
-  else p.resolve(result);
-};
+const SLAB_CACHE_MAX_BYTES = 128 << 20; // 128 MiB decoded slab LRU cache
+const SLAB_CACHE_MIN_ENTRIES = 4;
+const SLAB_CACHE_MAX_ENTRIES = 64;
+const SCRUB_DEBOUNCE_MS = 75;
+const SLAB_BADGE_DELAY_MS = 100;
 
-function call(op, args = {}, transfer = []) {
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    worker.postMessage({ id, op, ...args }, transfer);
-  });
+// ---------------------------------------------------------------- workers
+
+class WorkerClient {
+  #worker;
+  #pending = new Map();
+  #nextId = 1;
+  #onProgress = null;
+
+  constructor(onProgress = null) {
+    this.#onProgress = onProgress;
+    this.#spawn();
+  }
+
+  #spawn() {
+    this.#worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+    this.#worker.onmessage = ({ data: { id, progress, result, error } }) => {
+      if (progress !== undefined) {
+        if (this.#pending.has(id)) this.#onProgress?.(progress);
+        return;
+      }
+      const p = this.#pending.get(id);
+      if (!p) return;
+      this.#pending.delete(id);
+      if (error) p.reject(new Error(error));
+      else p.resolve(result);
+    };
+    this.#worker.onerror = (ev) => {
+      const err = new Error(ev?.message || "worker error");
+      for (const p of this.#pending.values()) p.reject(err);
+      this.#pending.clear();
+    };
+  }
+
+  call(op, args = {}, transfer = []) {
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      this.#worker.postMessage({ id, op, ...args }, transfer);
+    });
+  }
+
+  abortAll(reason = "cancelled") {
+    const err = new Error(reason);
+    err.cancelled = true;
+    for (const p of this.#pending.values()) p.reject(err);
+    this.#pending.clear();
+    this.#worker.terminate();
+    this.#spawn();
+  }
+
+  terminate() {
+    const err = new Error("worker closed");
+    err.cancelled = true;
+    for (const p of this.#pending.values()) p.reject(err);
+    this.#pending.clear();
+    this.#worker.terminate();
+  }
 }
+
+const encodeWorker = new WorkerClient((p) => updateBusyProgress(p));
+const decodeWorker = new WorkerClient();
+let prefetchWorker = null; // lazily created for multi-slab containers
+
+// ---------------------------------------------------------------- formatting & log
 
 const fmt = new Intl.NumberFormat("en-US");
 const bytesText = (n) => `${fmt.format(n)} B`;
 const ms = (t) => `${t.toFixed(1)} ms`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function log(text) {
   const line = document.createElement("li");
@@ -51,26 +106,189 @@ function setStatus(state, text) {
   $("status").textContent = text;
 }
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+// ---------------------------------------------------------------- busy / progress UI
+
+const busy = {
+  active: false,
+  baseLabel: "",
+  detail: "",
+  startedAt: 0,
+  tickTimer: null,
+  dots: 0,
+  cancelFn: null,
+  done: null,
+  total: null,
+};
+
+function renderBusyFrame() {
+  if (!busy.active) return;
+  const suffix = ".".repeat((busy.dots % 3) + 1);
+  const elapsed = ((performance.now() - busy.startedAt) / 1000).toFixed(1);
+  const pct =
+    busy.done !== null && busy.total > 0 ? ` (${Math.min(100, Math.round((100 * busy.done) / busy.total))}%)` : "";
+  const title = `${busy.baseLabel}${pct}${suffix}`;
+  $("status").textContent = `${title} · ${elapsed} s`;
+  $("overlay-title").textContent = title;
+  $("overlay-detail").textContent = busy.detail;
+  $("overlay-elapsed").textContent = `${elapsed} s elapsed`;
+}
+
+function setProgressBars(done, total) {
+  busy.done = done;
+  busy.total = total;
+  const bars = [
+    [$("status-progress"), $("status-progress-fill")],
+    [$("overlay-progress"), $("overlay-progress-fill")],
+  ];
+  const determinate = done !== null && total > 0;
+  const pct = determinate ? `${Math.max(2, Math.min(100, (100 * done) / total)).toFixed(1)}%` : "";
+  for (const [bar, fill] of bars) {
+    bar.hidden = false;
+    bar.classList.toggle("indeterminate", !determinate);
+    fill.style.width = determinate ? pct : "";
+  }
+}
+
+function beginBusy({ label, detail = "", done = null, total = null, onCancel = null, showOverlay = true }) {
+  endBusy();
+  busy.active = true;
+  busy.baseLabel = label;
+  busy.detail = detail;
+  busy.startedAt = performance.now();
+  busy.dots = 0;
+  busy.cancelFn = onCancel;
+  setLamp("status-lamp", "busy");
+  setProgressBars(done, total);
+  $("overlay-cancel").hidden = !onCancel;
+  $("stage-overlay").hidden = !showOverlay;
+  renderBusyFrame();
+  busy.tickTimer = setInterval(() => {
+    busy.dots++;
+    renderBusyFrame();
+  }, 300);
+}
+
+function updateBusyProgress({ label, detail, done = null, total = null }) {
+  if (!busy.active) return;
+  if (label !== undefined) busy.baseLabel = label;
+  if (detail !== undefined) busy.detail = detail;
+  setProgressBars(done, total);
+  renderBusyFrame();
+}
+
+function endBusy() {
+  if (busy.tickTimer) {
+    clearInterval(busy.tickTimer);
+    busy.tickTimer = null;
+  }
+  busy.active = false;
+  busy.cancelFn = null;
+  $("status-progress").hidden = true;
+  $("stage-overlay").hidden = true;
+  $("overlay-cancel").hidden = true;
+}
+
+// Corner slab decode badge (shown only when a cold slab decode takes > 100 ms)
+const slabBadge = {
+  delayTimer: null,
+  dotTimer: null,
+  dots: 0,
+  slabIndex: -1,
+};
+
+function showSlabBadgeDelayed(slabIndex) {
+  hideSlabBadge();
+  slabBadge.slabIndex = slabIndex;
+  slabBadge.delayTimer = setTimeout(() => {
+    slabBadge.dots = 0;
+    const tick = () => {
+      const suffix = ".".repeat((slabBadge.dots % 3) + 1);
+      $("slab-badge-text").textContent = `Decoding slab ${slabBadge.slabIndex + 1}${suffix}`;
+      slabBadge.dots++;
+    };
+    tick();
+    $("slab-badge").hidden = false;
+    slabBadge.dotTimer = setInterval(tick, 280);
+  }, SLAB_BADGE_DELAY_MS);
+}
+
+function hideSlabBadge() {
+  if (slabBadge.delayTimer) {
+    clearTimeout(slabBadge.delayTimer);
+    slabBadge.delayTimer = null;
+  }
+  if (slabBadge.dotTimer) {
+    clearInterval(slabBadge.dotTimer);
+    slabBadge.dotTimer = null;
+  }
+  slabBadge.slabIndex = -1;
+  $("slab-badge").hidden = true;
+}
+
+// ---------------------------------------------------------------- main-thread slab LRU cache
+
+const slabCache = new Map(); // slabIndex -> Int16Array | Uint16Array (LRU by insertion order)
+let slabCacheBytes = 0;
+
+function clearSlabCache() {
+  slabCache.clear();
+  slabCacheBytes = 0;
+}
+
+function getCachedSlab(index) {
+  const data = slabCache.get(index);
+  if (!data) return null;
+  slabCache.delete(index);
+  slabCache.set(index, data);
+  return data;
+}
+
+function putCachedSlab(index, data) {
+  if (slabCache.has(index)) {
+    slabCacheBytes -= slabCache.get(index).byteLength;
+    slabCache.delete(index);
+  }
+  slabCache.set(index, data);
+  slabCacheBytes += data.byteLength;
+  while (
+    slabCache.size > SLAB_CACHE_MIN_ENTRIES &&
+    (slabCacheBytes > SLAB_CACHE_MAX_BYTES || slabCache.size > SLAB_CACHE_MAX_ENTRIES)
+  ) {
+    const oldestKey = slabCache.keys().next().value;
+    slabCacheBytes -= slabCache.get(oldestKey).byteLength;
+    slabCache.delete(oldestKey);
+  }
+}
 
 // ---------------------------------------------------------------- state
 
 const view = {
   info: null,
   bytes: 0,
+  generation: 0, // incremented every time a new container is mounted
   z: 0,
   shown: -1,
-  loading: false,
-  pixels: null, // current slice samples
+  decoding: false,
+  scrubTimer: null,
+  pixels: null, // current slice subarray/view
+  imageData: null, // reused ImageData buffer
+  tileMapKey: "",
   window: 400,
   level: 40,
   auto: true,
   invert: false,
-  cached: [],
-  profile: "turbo",
+  profile: "turbo", // currently selected profile button
+  committedProfile: "turbo", // profile of the currently displayed container
   version: 2,
+  committedVersion: 2,
+  committedLabel: "",
   downloadName: "volume.tmz",
-  canReencode: false,
+  lastSource: null, // { volume, label, metadata, details, tileOptions } for re-compression
+  containerBytes: null, // compressed .tmz Uint8Array (for Save & prefetch worker)
+  prefetching: new Set(),
+  prefetchReady: false,
+  prefetchRunning: false,
+  prefetchQueue: [],
 };
 
 // ---------------------------------------------------------------- header
@@ -133,11 +351,10 @@ function showHeader(info, bytes, encoded) {
   $("header").replaceChildren(...items.flat());
 }
 
-// ---------------------------------------------------------------- slices
+// ---------------------------------------------------------------- slices & rendering
 
-// Window from the 1st to the 99th percentile, ignoring the lowest value
-// (padding outside the field of view, or background). For RGB, default to the
-// natural full sample range [0, 2^bits - 1].
+// Fast 1st–99th percentile auto-window (computed once on open or when clicking
+// "Auto W/L", instead of sorting 40K values on every slice change).
 function autoWindow(pixels) {
   if ((view.info?.channels || 1) === 3) {
     const maxVal = (1 << view.info.bits) - 1;
@@ -145,11 +362,15 @@ function autoWindow(pixels) {
     view.level = Math.round(maxVal / 2);
     return;
   }
-  const step = Math.max(1, Math.floor(pixels.length / 40000));
+  const step = Math.max(1, Math.floor(pixels.length / 8192));
   let min = Infinity;
-  for (let i = 0; i < pixels.length; i += step) min = Math.min(min, pixels[i]);
+  for (let i = 0; i < pixels.length; i += step) {
+    if (pixels[i] < min) min = pixels[i];
+  }
   const sample = [];
-  for (let i = 0; i < pixels.length; i += step) if (pixels[i] !== min) sample.push(pixels[i]);
+  for (let i = 0; i < pixels.length; i += step) {
+    if (pixels[i] !== min) sample.push(pixels[i]);
+  }
   if (sample.length === 0) sample.push(min);
   sample.sort((a, b) => a - b);
   const lo = sample[Math.floor(sample.length * 0.01)];
@@ -165,25 +386,34 @@ function render() {
   if (canvas.width !== info.width || canvas.height !== info.height) {
     canvas.width = info.width;
     canvas.height = info.height;
+    view.imageData = null;
   }
   const g = canvas.getContext("2d");
-  const image = g.createImageData(info.width, info.height);
+  if (!view.imageData || view.imageData.width !== info.width || view.imageData.height !== info.height) {
+    view.imageData = g.createImageData(info.width, info.height);
+  }
+  const image = view.imageData;
   const lo = view.level - view.window / 2;
   const scale = 255 / view.window;
   const out = image.data;
   if ((info.channels || 1) === 3) {
     const nPix = info.width * info.height;
     for (let i = 0, s = 0, j = 0; i < nPix; i++, s += 3, j += 4) {
-      out[j] = Math.max(0, Math.min(255, (pixels[s] - lo) * scale)) | 0;
-      out[j + 1] = Math.max(0, Math.min(255, (pixels[s + 1] - lo) * scale)) | 0;
-      out[j + 2] = Math.max(0, Math.min(255, (pixels[s + 2] - lo) * scale)) | 0;
+      let r = ((pixels[s] - lo) * scale) | 0;
+      let gr = ((pixels[s + 1] - lo) * scale) | 0;
+      let b = ((pixels[s + 2] - lo) * scale) | 0;
+      out[j] = r < 0 ? 0 : r > 255 ? 255 : r;
+      out[j + 1] = gr < 0 ? 0 : gr > 255 ? 255 : gr;
+      out[j + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
       out[j + 3] = 255;
     }
     $("wl").textContent = view.auto ? `RGB ${info.bits}-bit (true color)` : `RGB W ${view.window}  L ${view.level}`;
   } else {
     const invert = view.invert;
     for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
-      let v = Math.max(0, Math.min(255, (pixels[i] - lo) * scale)) | 0;
+      let v = ((pixels[i] - lo) * scale) | 0;
+      if (v < 0) v = 0;
+      else if (v > 255) v = 255;
       if (invert) v = 255 - v;
       out[j] = v;
       out[j + 1] = v;
@@ -206,50 +436,155 @@ function fitCanvas() {
   $("view").style.height = `${Math.max(1, Math.floor(info.height * scale))}px`;
 }
 
-function drawTiles() {
+function drawTiles(force = false) {
   const { info } = view;
   if (!info) return;
-  tileMap($("tiles"), {
-    slabs: Math.ceil(info.depth / info.slab),
-    stripes: Math.ceil(info.height / info.stripe),
-    current: Math.floor(view.z / info.slab),
-    cached: view.cached,
-  });
+  const slabs = Math.ceil(info.depth / info.slab);
+  const stripes = Math.ceil(info.height / info.stripe);
+  const current = Math.floor(view.z / info.slab);
+  const cached = [...slabCache.keys()];
+  const prefetching = [...view.prefetching];
+  const key = `${slabs}:${stripes}:${current}:${cached.join(",")}:${prefetching.join(",")}:${$("tiles").parentElement.clientWidth}`;
+  if (!force && key === view.tileMapKey) return;
+  view.tileMapKey = key;
+  tileMap($("tiles"), { slabs, stripes, current, cached, prefetching });
 }
 
-async function showSlice(z) {
-  view.z = z;
-  $("slice").value = String(z);
-  $("slice-label").textContent = `slice ${z + 1} / ${view.info.depth}`;
-  drawTiles();
-  if (view.loading) return; // the loop below picks up the latest request
-  view.loading = true;
+function sliceViewFromSlab(slabData, slabIndex, z) {
+  const { info } = view;
+  const channels = info.channels || 1;
+  const plane = info.height * info.width * channels;
+  const offset = (z - slabIndex * info.slab) * plane;
+  return slabData.subarray(offset, offset + plane);
+}
+
+// ---------------------------------------------------------------- background prefetching
+
+function schedulePrefetch(currentSlab) {
+  if (!view.info || !view.prefetchReady || !prefetchWorker) return;
+  const totalSlabs = Math.ceil(view.info.depth / view.info.slab);
+  if (totalSlabs <= 1) return;
+  const candidates = [currentSlab + 1, currentSlab - 1, currentSlab + 2, currentSlab - 2].filter(
+    (s) => s >= 0 && s < totalSlabs && !slabCache.has(s) && !view.prefetching.has(s),
+  );
+  view.prefetchQueue = candidates;
+  drainPrefetch();
+}
+
+async function drainPrefetch() {
+  if (view.prefetchRunning || !view.prefetchReady || !prefetchWorker) return;
+  const gen = view.generation;
+  view.prefetchRunning = true;
   try {
-    while (view.shown !== view.z) {
-      const want = view.z;
-      const r = await call("slice", { z: want });
-      view.pixels = r.data;
-      view.shown = want;
-      view.cached = r.cachedSlabs;
-      if (!r.cached) {
-        const z0 = r.slab * view.info.slab;
-        const z1 = Math.min(view.info.depth, z0 + view.info.slab);
-        const stripes = Math.ceil(view.info.height / view.info.stripe);
-        log(`decoded slab ${r.slab} (slices ${z0 + 1}–${z1}, ${plural(stripes, "tile")}) in ${ms(r.ms)}`);
-      }
-      if (view.auto) autoWindow(view.pixels);
-      render();
+    while (view.prefetchQueue.length > 0 && view.generation === gen) {
+      const s = view.prefetchQueue.shift();
+      if (slabCache.has(s) || view.prefetching.has(s)) continue;
+      view.prefetching.add(s);
       drawTiles();
+      try {
+        const r = await prefetchWorker.call("decodeSlab", { slabIndex: s });
+        if (view.generation !== gen) break;
+        putCachedSlab(s, r.data);
+      } catch (e) {
+        if (e?.cancelled) break;
+      } finally {
+        view.prefetching.delete(s);
+        if (view.generation === gen) drawTiles();
+      }
     }
-  } catch (e) {
-    setStatus("fail", e.message);
-    log(`error: ${e.message}`);
   } finally {
-    view.loading = false;
+    view.prefetchRunning = false;
   }
 }
 
-// ---------------------------------------------------------------- opening
+// ---------------------------------------------------------------- slice display
+
+function presentCachedSlice(z, slabIndex, slabData, runAutoWindow = false) {
+  view.pixels = sliceViewFromSlab(slabData, slabIndex, z);
+  view.shown = z;
+  if (runAutoWindow) autoWindow(view.pixels);
+  render();
+  drawTiles();
+  schedulePrefetch(slabIndex);
+}
+
+async function showSlice(z, { fromSlider = false, initWindow = false } = {}) {
+  if (!view.info) return;
+  z = Math.max(0, Math.min(view.info.depth - 1, z));
+  view.z = z;
+  $("slice").value = String(z);
+  $("slice-label").textContent = `slice ${z + 1} / ${view.info.depth}`;
+
+  const slabIndex = Math.floor(z / view.info.slab);
+  const cached = getCachedSlab(slabIndex);
+  if (cached) {
+    if (view.scrubTimer) {
+      clearTimeout(view.scrubTimer);
+      view.scrubTimer = null;
+    }
+    presentCachedSlice(z, slabIndex, cached, initWindow);
+    return;
+  }
+
+  drawTiles();
+
+  // While actively dragging the range slider across uncached slabs, debounce
+  // the WASM decode briefly so dragging from slice 1 to 200 skips intermediate
+  // slabs instead of queuing work behind them.
+  if (fromSlider) {
+    if (view.scrubTimer) clearTimeout(view.scrubTimer);
+    view.scrubTimer = setTimeout(() => {
+      view.scrubTimer = null;
+      decodeLatestSlab(initWindow);
+    }, SCRUB_DEBOUNCE_MS);
+    return;
+  }
+  await decodeLatestSlab(initWindow);
+}
+
+async function decodeLatestSlab(initWindow = false) {
+  if (view.decoding || !view.info) return;
+  const gen = view.generation;
+  view.decoding = true;
+  let needWindow = initWindow;
+  try {
+    while (view.shown !== view.z && view.generation === gen && view.info) {
+      const wantZ = view.z;
+      const wantSlab = Math.floor(wantZ / view.info.slab);
+      const cached = getCachedSlab(wantSlab);
+      if (cached) {
+        presentCachedSlice(wantZ, wantSlab, cached, needWindow);
+        needWindow = false;
+        continue;
+      }
+      showSlabBadgeDelayed(wantSlab);
+      const r = await decodeWorker.call("decodeSlab", { slabIndex: wantSlab });
+      hideSlabBadge();
+      if (view.generation !== gen) return;
+      putCachedSlab(wantSlab, r.data);
+      const z0 = wantSlab * view.info.slab;
+      const z1 = Math.min(view.info.depth, z0 + view.info.slab);
+      const stripes = Math.ceil(view.info.height / view.info.stripe);
+      log(`decoded slab ${wantSlab} (slices ${z0 + 1}–${z1}, ${plural(stripes, "tile")}) in ${ms(r.ms)}`);
+      // If the user kept scrolling inside this same slab while it decoded, show
+      // their latest slice immediately!
+      const showZ = Math.floor(view.z / view.info.slab) === wantSlab ? view.z : wantZ;
+      presentCachedSlice(showZ, wantSlab, r.data, needWindow);
+      needWindow = false;
+    }
+  } catch (e) {
+    hideSlabBadge();
+    if (!e?.cancelled && view.generation === gen) {
+      setStatus("fail", e.message);
+      log(`error: ${e.message}`);
+    }
+  } finally {
+    hideSlabBadge();
+    view.decoding = false;
+  }
+}
+
+// ---------------------------------------------------------------- opening & mounting
 
 function suggestedTmzName(label) {
   const clean = String(label || "volume")
@@ -260,16 +595,52 @@ function suggestedTmzName(label) {
   return `${clean || "volume"}.tmz`;
 }
 
-async function opened(result, label, keepSlice = false) {
+function updateProfileButtons(workingProfile = null) {
+  for (const b of document.querySelectorAll("[data-profile]")) {
+    const p = b.dataset.profile;
+    b.setAttribute("aria-pressed", String(p === view.profile));
+    b.classList.toggle("working", p === workingProfile);
+  }
+}
+
+async function mountContainer(result, label, { keepSlice = false, keepWindow = false } = {}) {
+  const gen = ++view.generation;
+  if (view.scrubTimer) {
+    clearTimeout(view.scrubTimer);
+    view.scrubTimer = null;
+  }
+  hideSlabBadge();
+  clearSlabCache();
+  view.prefetching.clear();
+  view.prefetchQueue = [];
+  view.prefetchReady = false;
+  if (prefetchWorker) {
+    prefetchWorker.abortAll("new container");
+  }
+
+  const containerBytes = result.containerBytes;
+  view.containerBytes = containerBytes;
+  if (result.source !== undefined) view.lastSource = result.source;
+  else if (result.kind === "tmz") view.lastSource = null;
+
+  // Pin container zero-copy inside decodeWorker's WASM memory.
+  await decodeWorker.call("loadContainer", { bytes: containerBytes });
+  if (view.generation !== gen) return;
+
   const prevZ = view.z;
   view.info = result.info;
   view.bytes = result.bytes;
   view.shown = -1;
-  view.cached = [];
-  view.auto = true;
-  view.invert = result.encoded?.details?.photometric === "MONOCHROME1";
-  view.canReencode = Boolean(result.encoded);
+  view.tileMapKey = "";
+  if (!keepWindow) {
+    view.auto = true;
+    view.invert = result.encoded?.details?.photometric === "MONOCHROME1";
+  }
+  view.committedProfile = result.encoded?.profile || view.profile;
+  view.committedVersion = result.info.version || 2;
+  view.committedLabel = label;
   view.downloadName = suggestedTmzName(result.encoded?.source || label);
+
   showHeader(result.info, result.bytes, result.encoded);
   $("slice").max = String(result.info.depth - 1);
   $("slice").disabled = result.info.depth < 2;
@@ -278,7 +649,10 @@ async function opened(result, label, keepSlice = false) {
   setLamp("verify-lamp", "off");
   $("verify-result").textContent = "";
   document.body.classList.add("loaded");
+  updateProfileButtons(null);
+  endBusy();
   setStatus("on", label);
+
   if (result.encoded) {
     const d = result.encoded.details;
     const extra =
@@ -291,33 +665,91 @@ async function opened(result, label, keepSlice = false) {
   } else {
     log(`opened ${label}`);
   }
+
+  // Lazily warm background prefetch worker for multi-slab containers so
+  // adjacent slabs pre-decode on a second CPU core.
+  const totalSlabs = Math.ceil(result.info.depth / result.info.slab);
+  if (totalSlabs > 1) {
+    if (!prefetchWorker) prefetchWorker = new WorkerClient();
+    prefetchWorker
+      .call("loadContainer", { bytes: containerBytes })
+      .then(() => {
+        if (view.generation !== gen) return;
+        view.prefetchReady = true;
+        schedulePrefetch(Math.floor(view.z / view.info.slab));
+      })
+      .catch(() => {});
+  }
+
   const targetZ = keepSlice ? Math.min(prevZ, result.info.depth - 1) : Math.floor(result.info.depth / 2);
-  await showSlice(targetZ);
+  await showSlice(targetZ, { initWindow: !keepWindow });
 }
+
+let activeJobId = 0;
 
 async function openFileList(fileList) {
   const files = Array.from(fileList).filter((f) => f && f.size > 0);
   if (files.length === 0) return;
+  const jobId = ++activeJobId;
+  encodeWorker.abortAll("replaced by new open");
   const label = files.length === 1 ? files[0].name : `${files.length} files`;
-  setStatus("busy", `reading ${label}`);
+  const lower = files[0].name.toLowerCase();
+  const isTmz = files.length === 1 && lower.endsWith(".tmz");
+
+  beginBusy({
+    label: isTmz ? `opening ${label}` : `reading ${label}`,
+    detail: files.length > 1 ? `0 / ${files.length} files` : `${bytesText(files[0].size)}`,
+    done: files.length > 1 ? 0 : null,
+    total: files.length > 1 ? files.length : null,
+    onCancel: () => {
+      activeJobId++;
+      encodeWorker.abortAll("cancelled by user");
+      endBusy();
+      updateProfileButtons(null);
+      if (view.info) setStatus("on", view.committedLabel);
+      else setStatus("off", "cancelled");
+      log(`cancelled opening ${label}`);
+    },
+  });
+
   try {
     const payloads = [];
     const transfers = [];
-    for (const f of files) {
+    for (let i = 0; i < files.length; i++) {
+      if (activeJobId !== jobId) return;
+      const f = files[i];
       const buf = await f.arrayBuffer();
       payloads.push({ name: f.webkitRelativePath || f.name, bytes: buf });
       transfers.push(buf);
+      if (files.length > 1 && ((i + 1) % 8 === 0 || i + 1 === files.length)) {
+        updateBusyProgress({
+          label: `reading ${files.length} files`,
+          detail: `${i + 1} / ${files.length} files loaded`,
+          done: i + 1,
+          total: files.length,
+        });
+      }
     }
-    const lower = files[0].name.toLowerCase();
-    const isTmz = files.length === 1 && lower.endsWith(".tmz");
-    if (!isTmz) setStatus("busy", `compressing ${label} (${view.profile})`);
-    const res = await call(
-      "open",
+    if (activeJobId !== jobId) return;
+    if (!isTmz) {
+      updateBusyProgress({
+        label: `compressing ${label} (${view.profile})`,
+        detail: "preparing volume in WebAssembly",
+        done: null,
+        total: null,
+      });
+    }
+    const res = await encodeWorker.call(
+      "parseAndEncode",
       { files: payloads, profile: view.profile, version: view.version },
       transfers,
     );
-    await opened(res, res.encoded?.source || files[0].name);
+    if (activeJobId !== jobId) return;
+    await mountContainer(res, res.encoded?.source || files[0].name);
   } catch (e) {
+    if (e?.cancelled || activeJobId !== jobId) return;
+    endBusy();
+    updateProfileButtons(null);
     setStatus("fail", e.message);
     log(`error: ${e.message}`);
   }
@@ -346,19 +778,24 @@ async function collectDroppedFiles(dataTransfer) {
 }
 
 async function openUrl(url) {
-  setStatus("busy", `fetching ${url}`);
+  const jobId = ++activeJobId;
+  beginBusy({ label: `fetching ${url}`, detail: "downloading container" });
   try {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const buffer = await response.arrayBuffer();
+    if (activeJobId !== jobId) return;
     const name = new URL(url, location.href).pathname.split("/").pop() || "container";
-    const res = await call(
-      "open",
+    const res = await encodeWorker.call(
+      "parseAndEncode",
       { files: [{ name, bytes: buffer }], profile: view.profile, version: view.version },
       [buffer],
     );
-    await opened(res, name);
+    if (activeJobId !== jobId) return;
+    await mountContainer(res, name);
   } catch (e) {
+    if (e?.cancelled || activeJobId !== jobId) return;
+    endBusy();
     setStatus("fail", `${url}: ${e.message}`);
   }
 }
@@ -366,9 +803,17 @@ async function openUrl(url) {
 async function verify() {
   $("verify").disabled = true;
   setLamp("verify-lamp", "busy");
-  $("verify-result").textContent = "decoding every tile";
+  let vDots = 0;
+  const vStart = performance.now();
+  const vTimer = setInterval(() => {
+    const suffix = ".".repeat((vDots++ % 3) + 1);
+    const sec = ((performance.now() - vStart) / 1000).toFixed(1);
+    $("verify-result").textContent = `decoding every tile and checking SHA-256${suffix} (${sec} s)`;
+  }, 300);
+  $("verify-result").textContent = "decoding every tile and checking SHA-256.";
   try {
-    const r = await call("verify");
+    const r = await decodeWorker.call("verify");
+    clearInterval(vTimer);
     const ok = r.digest === r.expected;
     setLamp("verify-lamp", ok ? "on" : "fail");
     $("verify-result").textContent = ok
@@ -376,6 +821,7 @@ async function verify() {
       : `MISMATCH: decoded ${r.digest}`;
     log(ok ? `verified full decode in ${ms(r.decodeMs)}` : "verification failed");
   } catch (e) {
+    clearInterval(vTimer);
     setLamp("verify-lamp", "fail");
     $("verify-result").textContent = e.message;
   } finally {
@@ -383,10 +829,10 @@ async function verify() {
   }
 }
 
-async function save() {
-  const { bytes } = await call("download");
+function save() {
+  if (!view.containerBytes) return;
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  a.href = URL.createObjectURL(new Blob([view.containerBytes], { type: "application/octet-stream" }));
   a.download = view.downloadName;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
@@ -404,7 +850,7 @@ function applyTheme(theme) {
   document.documentElement.style.setProperty("--dither", ditherTile(colors().faint, 0.07));
   wordmark($("wordmark"));
   for (const [id, state] of Object.entries(lamps)) lamp($(id), state);
-  drawTiles();
+  drawTiles(true);
 }
 
 function storedTheme() {
@@ -416,24 +862,71 @@ function storedTheme() {
 }
 
 async function selectProfile(profile, version) {
+  const sameAsCommitted = view.info && view.committedProfile === profile && view.committedVersion === version && !busy.active;
+  if (sameAsCommitted) return;
+
   view.profile = profile;
   view.version = version;
-  for (const b of document.querySelectorAll("[data-profile]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.profile === profile));
+
+  if (!view.lastSource) {
+    updateProfileButtons(null);
+    return;
   }
-  if (view.canReencode) {
-    setStatus("busy", `re-compressing with ${profile}`);
-    try {
-      const res = await call("reencode", { profile, version });
-      if (res) await opened(res, res.encoded?.source || "volume", true);
-    } catch (e) {
-      setStatus("fail", e.message);
-      log(`error: ${e.message}`);
-    }
+
+  // Cancel any in-flight compression immediately so switching from Max -> Fast
+  // never queues behind a slow re-encode.
+  const jobId = ++activeJobId;
+  encodeWorker.abortAll("profile switched");
+  updateProfileButtons(profile);
+
+  const vol = view.lastSource.volume;
+  const shape =
+    (vol.channels || 1) === 3
+      ? `${vol.depth} × ${vol.height} × ${vol.width} × 3`
+      : `${vol.depth} × ${vol.height} × ${vol.width}`;
+
+  beginBusy({
+    label: `re-compressing with ${profile}`,
+    detail: `${shape} · ${(vol.data.byteLength / 1e6).toFixed(1)} MB · TMZ2`,
+    onCancel: () => {
+      activeJobId++;
+      encodeWorker.abortAll("cancelled by user");
+      endBusy();
+      view.profile = view.committedProfile;
+      view.version = view.committedVersion;
+      updateProfileButtons(null);
+      if (view.info) setStatus("on", view.committedLabel);
+      log(`cancelled re-compression to ${profile} (kept ${view.committedProfile})`);
+    },
+  });
+
+  try {
+    const res = await encodeWorker.call("encodeVolume", {
+      source: view.lastSource,
+      profile,
+      version,
+    });
+    if (activeJobId !== jobId) return;
+    await mountContainer(res, res.encoded?.source || view.committedLabel || "volume", {
+      keepSlice: true,
+      keepWindow: true,
+    });
+  } catch (e) {
+    if (e?.cancelled || activeJobId !== jobId) return;
+    endBusy();
+    view.profile = view.committedProfile;
+    view.version = view.committedVersion;
+    updateProfileButtons(null);
+    setStatus("fail", e.message);
+    log(`error: ${e.message}`);
   }
 }
 
 // ---------------------------------------------------------------- wiring
+
+$("overlay-cancel").addEventListener("click", () => {
+  busy.cancelFn?.();
+});
 
 $("file").addEventListener("change", (e) => {
   if (e.target.files?.length) openFileList(e.target.files);
@@ -444,10 +937,29 @@ $("folder").addEventListener("change", (e) => {
   e.target.value = "";
 });
 $("phantom").addEventListener("click", async () => {
-  setStatus("busy", `generating and compressing 64 × 256 × 256 synthetic chest CT (${view.profile})`);
+  const jobId = ++activeJobId;
+  encodeWorker.abortAll("replaced by phantom");
+  updateProfileButtons(view.profile);
+  beginBusy({
+    label: `compressing sample CT (${view.profile})`,
+    detail: "64 × 256 × 256 · 8.4 MB · TMZ2",
+    onCancel: () => {
+      activeJobId++;
+      encodeWorker.abortAll("cancelled by user");
+      endBusy();
+      updateProfileButtons(null);
+      if (view.info) setStatus("on", view.committedLabel);
+      else setStatus("off", "cancelled");
+    },
+  });
   try {
-    await opened(await call("phantom", { profile: view.profile, version: view.version }), "synthetic chest CT");
+    const res = await encodeWorker.call("phantom", { profile: view.profile, version: view.version });
+    if (activeJobId !== jobId) return;
+    await mountContainer(res, "synthetic chest CT");
   } catch (e) {
+    if (e?.cancelled || activeJobId !== jobId) return;
+    endBusy();
+    updateProfileButtons(null);
     setStatus("fail", e.message);
   }
 });
@@ -456,7 +968,8 @@ for (const b of document.querySelectorAll("[data-profile]")) {
 }
 $("verify").addEventListener("click", verify);
 $("save").addEventListener("click", save);
-$("slice").addEventListener("input", (e) => showSlice(Number(e.target.value)));
+$("slice").addEventListener("input", (e) => showSlice(Number(e.target.value), { fromSlider: true }));
+$("slice").addEventListener("change", (e) => showSlice(Number(e.target.value), { fromSlider: false }));
 $("auto").addEventListener("click", () => {
   view.auto = true;
   if (view.pixels) autoWindow(view.pixels);
@@ -531,7 +1044,7 @@ for (const b of document.querySelectorAll("[data-set-theme]")) {
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => applyTheme(storedTheme()));
 new ResizeObserver(() => {
   fitCanvas();
-  drawTiles();
+  drawTiles(true);
 }).observe($("stage"));
 
 applyTheme(storedTheme());

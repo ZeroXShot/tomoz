@@ -102,36 +102,49 @@ export function lamp(canvas, state, scale = 2) {
 /**
  * The tiles of a container: columns are slabs (slices), rows are stripes
  * (rows of the image). `current` is the slab being shown, `cached` the slabs
- * held decoded.
+ * held decoded, and `prefetching` slabs currently decoding in the background.
  */
-export function tileMap(canvas, { slabs, stripes, current, cached }, cell = 18) {
+export function tileMap(canvas, { slabs, stripes, current, cached, prefetching = [] }, cell = 18) {
   const maxWidth = canvas.parentElement.clientWidth || 600;
   const size = Math.max(3, Math.min(cell, Math.floor((maxWidth - 2) / Math.max(1, slabs)) - 1));
   const w = slabs * (size + 1) + 1;
   const h = stripes * (size + 1) + 1;
-  canvas.width = w;
-  canvas.height = h;
-  canvas.style.width = `${w}px`;
-  canvas.style.height = `${h}px`;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+  }
   const g = canvas.getContext("2d");
   const c = colors();
   g.fillStyle = c.paper;
   g.fillRect(0, 0, w, h);
+  const cachedSet = new Set(cached);
+  const prefetchSet = new Set(prefetching);
   for (let s = 0; s < slabs; s++) {
+    const state = s === current ? "current" : cachedSet.has(s) ? "cached" : prefetchSet.has(s) ? "prefetch" : "idle";
     for (let r = 0; r < stripes; r++) {
       const x0 = 1 + s * (size + 1);
       const y0 = 1 + r * (size + 1);
-      const state = s === current ? "current" : cached.includes(s) ? "cached" : "idle";
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          const edge = x === 0 || y === 0 || x === size - 1 || y === size - 1;
-          let color = null;
-          if (state === "current") color = c.signal;
-          else if (state === "cached") color = edge || dithered(x, y, 0.5) ? c.ink : null;
-          else color = edge ? c.faint : null;
-          if (color) {
-            g.fillStyle = color;
-            g.fillRect(x0 + x, y0 + y, 1, 1);
+      if (state === "current") {
+        g.fillStyle = c.signal;
+        g.fillRect(x0, y0, size, size);
+      } else if (state === "idle") {
+        g.fillStyle = c.faint;
+        g.fillRect(x0, y0, size, 1);
+        g.fillRect(x0, y0 + size - 1, size, 1);
+        g.fillRect(x0, y0 + 1, 1, size - 2);
+        g.fillRect(x0 + size - 1, y0 + 1, 1, size - 2);
+      } else {
+        g.fillStyle = state === "prefetch" ? c.signal : c.ink;
+        g.fillRect(x0, y0, size, 1);
+        g.fillRect(x0, y0 + size - 1, size, 1);
+        g.fillRect(x0, y0 + 1, 1, size - 2);
+        g.fillRect(x0 + size - 1, y0 + 1, 1, size - 2);
+        const level = state === "prefetch" ? 0.25 : 0.5;
+        for (let y = 1; y < size - 1; y++) {
+          for (let x = 1; x < size - 1; x++) {
+            if (dithered(x, y, level)) g.fillRect(x0 + x, y0 + y, 1, 1);
           }
         }
       }

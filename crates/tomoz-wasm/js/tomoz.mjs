@@ -72,6 +72,94 @@ const PROFILE_CODES = {
   turbo: 3,
 };
 
+function parseSlices(slices) {
+  if (slices === undefined) return [0, 0];
+  const [z0, z1] = slices;
+  if (!Number.isInteger(z0) || !Number.isInteger(z1) || z0 < 0 || z1 <= z0 || z1 > 0xffffffff) {
+    throw new RangeError("slices must be [start, end) with 0 <= start < end");
+  }
+  return [z0, z1];
+}
+
+function unpackVolume(out) {
+  const header = new DataView(out.buffer, 0, HEADER_BYTES_EX);
+  const [depth, height, width, bits, signed, channels] = [0, 4, 8, 12, 16, 20].map((o) => header.getUint32(o, true));
+  const n = (out.byteLength - HEADER_BYTES_EX) / 2;
+  const data = signed ? new Int16Array(out.buffer, HEADER_BYTES_EX, n) : new Uint16Array(out.buffer, HEADER_BYTES_EX, n);
+  return { depth, height, width, bits, signed: signed !== 0, channels, data };
+}
+
+const CONTAINER_GC =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((held) => {
+        if (!held.freed && !held.ownerBroken()) {
+          held.freed = true;
+          held.ex.tomoz_free(held.ptr, held.len);
+        }
+      })
+    : null;
+
+/**
+ * A Tomoz container pinned inside WebAssembly linear memory so repeated
+ * slice/slab decodes avoid re-copying the compressed bytes across the JS/WASM
+ * boundary. Call {@link close} when finished to release WASM memory promptly.
+ */
+export class Container {
+  #tomoz;
+  #held;
+  #info;
+
+  /** @internal */
+  constructor(tomoz, held, info) {
+    this.#tomoz = tomoz;
+    this.#held = held;
+    this.#info = info;
+    CONTAINER_GC?.register(this, held, held);
+  }
+
+  /** Length of the compressed container in bytes. */
+  get byteLength() {
+    return this.#held.len;
+  }
+
+  /** Whether {@link close} has been called. */
+  get closed() {
+    return this.#held.freed;
+  }
+
+  /** Parsed container header. */
+  info() {
+    if (this.#held.freed) throw new TomozError("container is closed");
+    return { ...this.#info };
+  }
+
+  /**
+   * Decodes the whole container or slices `[start, end)` directly from the
+   * pinned WASM buffer (zero input copy).
+   *
+   * @param {{ slices?: [number, number] }} [options]
+   */
+  decode({ slices } = {}) {
+    if (this.#held.freed) throw new TomozError("container is closed");
+    const [z0, z1] = parseSlices(slices);
+    return this.#tomoz._decodePinned(this.#held.ptr, this.#held.len, z0, z1);
+  }
+
+  /** Returns a fresh `Uint8Array` copy of the compressed container bytes. */
+  bytes() {
+    if (this.#held.freed) throw new TomozError("container is closed");
+    return this.#tomoz._copyPinned(this.#held.ptr, this.#held.len);
+  }
+
+  /** Releases the container buffer inside WebAssembly linear memory. */
+  close() {
+    if (this.#held.freed) return;
+    CONTAINER_GC?.unregister(this.#held);
+    this.#held.freed = true;
+    this.#tomoz._freePinned(this.#held.ptr, this.#held.len);
+  }
+}
+
 /** A loaded instance of the codec. Not safe to share between threads. */
 export class Tomoz {
   #exports;
@@ -89,6 +177,22 @@ export class Tomoz {
     return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
   }
 
+  #callPtr(name, ptr, len, ...args) {
+    if (this.#broken) throw new TomozError(`the codec stopped after an internal error (${this.#broken}); load it again`);
+    const ex = this.#exports;
+    try {
+      const out = ex[name](ptr, len, ...args) >>> 0;
+      if (out === 0) throw new TomozError(this.#error());
+      const outLen = ex.tomoz_result_len() >>> 0;
+      const copy = new Uint8Array(ex.memory.buffer, out, outLen).slice();
+      ex.tomoz_free(out, outLen);
+      return copy;
+    } catch (e) {
+      if (e instanceof WebAssembly.RuntimeError) this.#broken = e.message;
+      throw e;
+    }
+  }
+
   // Copies `input` into the module, calls `name(ptr, len, ...args)` and
   // returns a copy of the result buffer.
   #call(name, input, ...args) {
@@ -99,14 +203,53 @@ export class Tomoz {
     try {
       ptr = ex.tomoz_alloc(len) >>> 0;
       new Uint8Array(ex.memory.buffer, ptr, len).set(input);
-      const out = ex[name](ptr, len, ...args) >>> 0;
-      if (out === 0) throw new TomozError(this.#error());
-      const outLen = ex.tomoz_result_len() >>> 0;
-      const copy = new Uint8Array(ex.memory.buffer, out, outLen).slice();
-      ex.tomoz_free(out, outLen);
-      return copy;
+      return this.#callPtr(name, ptr, len, ...args);
     } catch (e) {
       // A trap (a bug in the codec) leaves the module in an unknown state.
+      if (e instanceof WebAssembly.RuntimeError) this.#broken = e.message;
+      throw e;
+    } finally {
+      if (!this.#broken && ptr !== 0) ex.tomoz_free(ptr, len);
+    }
+  }
+
+  /** @internal */
+  _decodePinned(ptr, len, z0, z1) {
+    return unpackVolume(this.#callPtr("tomoz_decode_ex", ptr, len, z0, z1));
+  }
+
+  /** @internal */
+  _copyPinned(ptr, len) {
+    if (this.#broken) throw new TomozError(`the codec stopped after an internal error (${this.#broken}); load it again`);
+    return new Uint8Array(this.#exports.memory.buffer, ptr, len).slice();
+  }
+
+  /** @internal */
+  _freePinned(ptr, len) {
+    if (!this.#broken && ptr !== 0) this.#exports.tomoz_free(ptr, len);
+  }
+
+  /**
+   * Opens a container inside WebAssembly memory so subsequent {@link Container.decode}
+   * calls avoid copying the compressed bytes again.
+   *
+   * @param {BufferSource} container
+   * @returns {Container}
+   */
+  open(container) {
+    if (this.#broken) throw new TomozError(`the codec stopped after an internal error (${this.#broken}); load it again`);
+    const bytes = asBytes(container);
+    const ex = this.#exports;
+    const len = bytes.byteLength;
+    let ptr = 0;
+    try {
+      ptr = ex.tomoz_alloc(len) >>> 0;
+      new Uint8Array(ex.memory.buffer, ptr, len).set(bytes);
+      const info = JSON.parse(new TextDecoder().decode(this.#callPtr("tomoz_info", ptr, len)));
+      const held = { ex, ptr, len, freed: false, ownerBroken: () => this.#broken !== null };
+      ptr = 0; // ownership transferred to Container
+      return new Container(this, held, info);
+    } catch (e) {
       if (e instanceof WebAssembly.RuntimeError) this.#broken = e.message;
       throw e;
     } finally {
@@ -135,20 +278,8 @@ export class Tomoz {
    *   signed: boolean, channels: number, data: Int16Array | Uint16Array }}
    */
   decode(container, { slices } = {}) {
-    let z0 = 0;
-    let z1 = 0;
-    if (slices !== undefined) {
-      [z0, z1] = slices;
-      if (!Number.isInteger(z0) || !Number.isInteger(z1) || z0 < 0 || z1 <= z0 || z1 > 0xffffffff) {
-        throw new RangeError("slices must be [start, end) with 0 <= start < end");
-      }
-    }
-    const out = this.#call("tomoz_decode_ex", asBytes(container), z0, z1);
-    const header = new DataView(out.buffer, 0, HEADER_BYTES_EX);
-    const [depth, height, width, bits, signed, channels] = [0, 4, 8, 12, 16, 20].map((o) => header.getUint32(o, true));
-    const n = (out.byteLength - HEADER_BYTES_EX) / 2;
-    const data = signed ? new Int16Array(out.buffer, HEADER_BYTES_EX, n) : new Uint16Array(out.buffer, HEADER_BYTES_EX, n);
-    return { depth, height, width, bits, signed: signed !== 0, channels, data };
+    const [z0, z1] = parseSlices(slices);
+    return unpackVolume(this.#call("tomoz_decode_ex", asBytes(container), z0, z1));
   }
 
   /**

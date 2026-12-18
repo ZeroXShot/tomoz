@@ -80,7 +80,7 @@ export interface EncodeOptions {
   packing?: boolean;
   /** Built-in predictor profile (default `"balanced"`). */
   profile?: Profile;
-  /** Container format version (`1` = TMZ1, `2` = TMZ2). Defaults to `2` for `"turbo"` or RGB and `1` otherwise. */
+  /** Container format version (`2` = TMZ2 default, `1` = legacy TMZ1 for grayscale neural profiles). */
   version?: 1 | 2;
   /** Optional opaque metadata bytes (e.g. `b"nifti1\0\0"` header envelope). */
   metadata?: BufferSource;
@@ -91,9 +91,24 @@ export interface DecodeOptions {
   slices?: [number, number];
 }
 
+/**
+ * A container pinned inside WebAssembly memory for zero-copy repeated slice/slab
+ * decodes. Call {@link close} when finished.
+ */
+export class Container {
+  private constructor();
+  readonly byteLength: number;
+  readonly closed: boolean;
+  info(): Info;
+  decode(options?: DecodeOptions): Volume;
+  bytes(): Uint8Array;
+  close(): void;
+}
+
 /** A loaded instance of the codec. Not safe to share between threads. */
 export class Tomoz {
   private constructor(instance: WebAssembly.Instance);
+  open(container: BufferSource): Container;
   info(container: BufferSource): Info;
   decode(container: BufferSource, options?: DecodeOptions): Volume;
   encode(

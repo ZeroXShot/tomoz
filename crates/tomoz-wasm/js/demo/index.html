@@ -70,6 +70,7 @@ h2::before { content: ""; display: inline-block; width: 6px; height: 6px; margin
 .themes button + button, .segmented button + button { border-left: 0; }
 .segmented { margin: 10px 0 6px; }
 .segmented button { flex: 1; padding: 7px 6px; font-size: 10px; letter-spacing: 0.06em; }
+.segmented button.working { background: var(--signal); color: var(--paper); border-color: var(--ink); }
 .field-label { display: block; margin: 10px 0 4px; font: 600 10px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
 
 button, .button {
@@ -103,9 +104,35 @@ main {
 
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 8px; }
 .hint { margin: 6px 0 0; font: 11px/1.4 var(--mono); color: var(--muted); }
-.status { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0 20px; font: 12px/1.4 var(--mono); }
+.status { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0 8px; font: 12px/1.4 var(--mono); }
 .status canvas { flex: none; margin-top: 1px; }
 .status span { overflow-wrap: anywhere; }
+
+/* Progress bars (inline under status & inside stage overlay) */
+.progress {
+  position: relative;
+  height: 7px;
+  border: 1px solid var(--ink);
+  background: var(--stage);
+  overflow: hidden;
+  margin: 0 0 16px;
+}
+.progress[hidden] { display: none; }
+.progress-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0%;
+  background: var(--signal);
+  transition: width 120ms linear;
+}
+.progress.indeterminate .progress-fill {
+  width: 38%;
+  animation: progress-sweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes progress-sweep {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(290%); }
+}
 
 dl {
   display: grid;
@@ -141,6 +168,85 @@ body.loaded .empty { display: none; }
 body.dragging #stage { outline: 2px dashed var(--signal); outline-offset: -8px; }
 input[type="range"] { width: 100%; accent-color: var(--signal); margin: 0; }
 
+/* Stage busy overlay (visible during reading, parsing, compression & re-compression) */
+#stage-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: color-mix(in srgb, var(--stage) 76%, transparent);
+  backdrop-filter: blur(3px);
+}
+#stage-overlay[hidden] { display: none; }
+.overlay-card {
+  width: min(420px, 100%);
+  background: var(--paper);
+  border: 2px solid var(--ink);
+  box-shadow: 5px 5px 0 var(--signal);
+  padding: 16px 18px;
+  font-family: var(--mono);
+}
+.overlay-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+}
+.overlay-dot {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  background: var(--signal);
+  animation: pulse-dot 0.9s steps(2, start) infinite;
+}
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+.overlay-title {
+  margin: 0;
+  font: 600 12px/1.35 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink);
+}
+.overlay-detail {
+  margin: 0 0 12px;
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+  min-height: 1.4em;
+}
+.overlay-card .progress { margin: 0 0 12px; height: 9px; }
+.overlay-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font: 11px/1 var(--mono);
+  color: var(--muted);
+}
+
+/* Corner non-blocking slab decode badge (shown only if a cold slab decode takes > 100 ms) */
+#slab-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  box-shadow: 2px 2px 0 var(--signal);
+  font: 600 11px/1 var(--mono);
+  color: var(--ink);
+  pointer-events: none;
+}
+#slab-badge[hidden] { display: none; }
+
 .tiles p { margin: 0 0 10px; font: 11px/1.4 var(--mono); color: var(--muted); }
 #log { list-style: none; margin: 0; padding: 0; font: 12px/1.5 var(--mono); max-height: 180px; overflow: auto; }
 #log li { display: flex; gap: 14px; }
@@ -172,14 +278,17 @@ footer a { color: var(--ink); }
       <button type="button" id="phantom">Sample CT</button>
     </div>
     <p class="hint">Drop a .tmz, .nii, .nii.gz, .npy, single/multiple .dcm slices, or an entire DICOM folder on the page. Supports grayscale and lossless RGB.</p>
-    <span class="field-label">Compression profile</span>
+    <span class="field-label">Compression profile (TMZ2)</span>
     <div class="segmented" role="group" aria-label="Compression profile">
-      <button type="button" data-profile="turbo" data-version="2" aria-pressed="true">Turbo v2</button>
-      <button type="button" data-profile="fast" data-version="2" aria-pressed="false">Fast v2</button>
-      <button type="button" data-profile="balanced" data-version="1" aria-pressed="false">Balanced</button>
-      <button type="button" data-profile="max" data-version="1" aria-pressed="false">Max</button>
+      <button type="button" data-profile="turbo" data-version="2" aria-pressed="true">Turbo</button>
+      <button type="button" data-profile="fast" data-version="2" aria-pressed="false">Fast</button>
+      <button type="button" data-profile="balanced" data-version="2" aria-pressed="false">Balanced</button>
+      <button type="button" data-profile="max" data-version="2" aria-pressed="false">Max</button>
     </div>
     <p class="status"><canvas id="status-lamp" width="16" height="16"></canvas><span id="status"></span></p>
+    <div id="status-progress" class="progress indeterminate" hidden role="progressbar" aria-label="Working">
+      <div id="status-progress-fill" class="progress-fill"></div>
+    </div>
     <h2>Header</h2>
     <dl id="header"></dl>
     <div class="actions">
@@ -198,13 +307,30 @@ footer a { color: var(--ink); }
     <div id="stage">
       <canvas id="view" role="img" aria-label="Current slice"></canvas>
       <p class="empty">No volume open.<br>Open or drop .tmz, .dcm (or a DICOM folder), .nii/.nii.gz, or .npy.<br>Slices decode on demand: only the tiles of the slab on screen.</p>
+      <div id="slab-badge" hidden aria-live="polite"><span class="overlay-dot"></span><span id="slab-badge-text">Decoding slab</span></div>
+      <div id="stage-overlay" hidden role="status" aria-live="polite">
+        <div class="overlay-card">
+          <div class="overlay-head">
+            <span class="overlay-dot"></span>
+            <p id="overlay-title" class="overlay-title">Working</p>
+          </div>
+          <p id="overlay-detail" class="overlay-detail"></p>
+          <div id="overlay-progress" class="progress indeterminate">
+            <div id="overlay-progress-fill" class="progress-fill"></div>
+          </div>
+          <div class="overlay-foot">
+            <span id="overlay-elapsed">0.0 s</span>
+            <button type="button" id="overlay-cancel" hidden>Cancel</button>
+          </div>
+        </div>
+      </div>
     </div>
     <input id="slice" type="range" min="0" max="0" value="0" disabled aria-label="Slice">
     <p class="hint">Mouse wheel, arrow keys or the slider move through slices. Drag on the image to adjust window and level.</p>
   </section>
   <section class="panel tiles">
     <h2>Tiles</h2>
-    <p>Columns are slabs of slices, rows are stripes of image rows; each tile decodes on its own. Solid: the slab on screen. Dithered: decoded and cached. Outline: never decoded.</p>
+    <p>Columns are slabs of slices, rows are stripes of image rows; each tile decodes on its own. Solid: the slab on screen. Dithered: decoded and cached (adjacent slabs prefetch in the background). Outline: never decoded.</p>
     <canvas id="tiles"></canvas>
   </section>
   <section class="panel log">

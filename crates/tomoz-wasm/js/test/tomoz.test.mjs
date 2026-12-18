@@ -111,7 +111,8 @@ describe("conformance", async () => {
       const volume = phantom(c);
       assert.equal(sha256(bytesOf(volume.data)), c.samples_sha256, "phantom generator differs from the Rust one");
       const profile = c.profile ?? "balanced";
-      const container = tomoz.encode(volume, { slab: c.slab, stripe: c.stripe, packing: c.packing, profile });
+      const version = c.version ?? 1;
+      const container = tomoz.encode(volume, { slab: c.slab, stripe: c.stripe, packing: c.packing, profile, version });
       assert.equal(sha256(container), c.container_sha256, "the WebAssembly build encodes differently from native");
       assert.equal(container.byteLength, c.container_bytes);
 
@@ -128,12 +129,16 @@ describe("conformance", async () => {
       assert.deepEqual(part.data, volume.data.subarray(start * c.height * c.width));
 
       const info = tomoz.info(container);
-      assert.equal(info.version, 1);
+      assert.equal(info.version, version);
       assert.equal(info.channels, 1);
       assert.equal(info.sha256, c.samples_sha256);
-      const models = doc.profiles?.[profile] ?? { model_2d: doc.model_2d, model_3d: doc.model_3d };
-      assert.equal(info.model2d, models.model_2d);
-      assert.equal(info.model3d, models.model_3d);
+      if (profile === "turbo") {
+        assert.equal(info.predictor, "turbo");
+      } else {
+        const models = doc.profiles?.[profile] ?? { model_2d: doc.model_2d, model_3d: doc.model_3d };
+        assert.equal(info.model2d, models.model_2d);
+        assert.equal(info.model3d, models.model_3d);
+      }
     });
   }
 });
@@ -175,15 +180,20 @@ describe("api", () => {
     assert.deepEqual(Array.from(tomoz.decode(container).data), [1]);
   });
 
-  test("supports turbo, fast, balanced and max profiles across TMZ1 and TMZ2", () => {
+  test("supports turbo, fast, balanced and max profiles (TMZ2 default + TMZ1 opt-in)", () => {
     const volume = phantom({ depth: 4, height: 24, width: 24, bits: 12, signed: true, seed: 11, noise: 40, step: 1 });
     const ids = new Set();
     for (const profile of ["fast", "balanced", "max"]) {
       const container = tomoz.encode(volume, { profile });
       const info = tomoz.info(container);
-      assert.equal(info.version, 1);
+      assert.equal(info.version, 2);
+      assert.equal(info.predictor, "neural");
       ids.add(`${info.model2d}:${info.model3d}`);
       assert.deepEqual(tomoz.decode(container).data, volume.data);
+
+      const legacy = tomoz.encode(volume, { profile, version: 1 });
+      assert.equal(tomoz.info(legacy).version, 1);
+      assert.deepEqual(tomoz.decode(legacy).data, volume.data);
     }
     assert.equal(ids.size, 3);
 
@@ -194,12 +204,25 @@ describe("api", () => {
     assert.deepEqual(tomoz.decode(turbo).data, volume.data);
     assert.deepEqual(tomoz.decode(turbo, { slices: [2, 4] }).data, volume.data.subarray(2 * 24 * 24));
 
-    const fastV2 = tomoz.encode(volume, { profile: "fast", version: 2 });
-    assert.equal(tomoz.info(fastV2).version, 2);
-    assert.equal(tomoz.info(fastV2).predictor, "neural");
-    assert.deepEqual(tomoz.decode(fastV2).data, volume.data);
-
     assert.throws(() => tomoz.encode(volume, { profile: "unknown" }), RangeError);
+  });
+
+  test("zero-copy pinned Container handle (open/info/decode/bytes/close)", () => {
+    const volume = phantom({ depth: 6, height: 24, width: 24, bits: 12, signed: true, seed: 21, noise: 35, step: 1 });
+    const encoded = tomoz.encode(volume, { slab: 2, profile: "balanced" });
+    const handle = tomoz.open(encoded);
+    assert.equal(handle.byteLength, encoded.byteLength);
+    assert.equal(handle.closed, false);
+    assert.equal(handle.info().version, 2);
+    assert.deepEqual(handle.bytes(), encoded);
+    assert.deepEqual(handle.decode().data, volume.data);
+    assert.deepEqual(handle.decode({ slices: [2, 4] }).data, volume.data.subarray(2 * 24 * 24, 4 * 24 * 24));
+    handle.close();
+    handle.close(); // idempotent
+    assert.equal(handle.closed, true);
+    assert.throws(() => handle.info(), /closed/);
+    assert.throws(() => handle.decode(), /closed/);
+    assert.throws(() => tomoz.open(new Uint8Array([1, 2, 3])), TomozError);
   });
 
   test("supports lossless RGB (YCoCg-R 8-bit and direct 16-bit) and metadata", () => {

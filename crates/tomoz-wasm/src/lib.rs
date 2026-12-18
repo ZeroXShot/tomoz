@@ -337,7 +337,8 @@ pub unsafe extern "C" fn tomoz_encode_with_profile(
 /// Full encoder ABI supporting grayscale (`channels = 1`) and lossless RGB
 /// (`channels = 3`, unsigned, `YCoCg-R` for `1..=15` bits), profiles
 /// (`0` = balanced, `1` = fast, `2` = max, `3` = turbo), container version
-/// (`0` = auto, `1` = TMZ1, `2` = TMZ2), and optional opaque `metadata`.
+/// (`0` = default `TMZ2`, `1` = legacy `TMZ1`, `2` = `TMZ2`), and optional
+/// opaque `metadata`.
 ///
 /// # Safety
 ///
