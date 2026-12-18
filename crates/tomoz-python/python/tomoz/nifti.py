@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from . import _tomoz
+from .s3 import S3Client, resolve_tmz_bytes
 
 METADATA_TAG = b"nifti1\x00\x00"
 _MAX_NIFTI_BYTES = 4 << 30  # 4 GiB decompression bomb guard (matches CLI)
@@ -386,6 +387,7 @@ def encode_nifti(
     profile: str = "balanced",
     models: Any = None,
     threads: int | None = None,
+    version: int | None = None,
 ) -> bytes:
     """Compresses a `.nii` / `.nii.gz` file to `.tmz` bytes (and writes `dst` if given)."""
     arr, hdr = read_nifti(src)
@@ -398,6 +400,7 @@ def encode_nifti(
         profile=profile,
         models=models,
         threads=threads,
+        version=version,
     )
     if dst is not None:
         Path(dst).write_bytes(data)
@@ -413,15 +416,17 @@ def decode_nifti(
     max_samples: int | None = None,
     threads: int | None = None,
     apply_scaling: bool = False,
+    s3_client: S3Client | None = None,
 ) -> tuple[np.ndarray, NiftiHeader]:
     """Decodes a NIfTI-tagged `.tmz` container to `(array_zyx, NiftiHeader)`.
 
-    If `dst` is provided, writes the restored `.nii` or `.nii.gz` file. When
-    `apply_scaling=True` and the NIfTI header declares a non-identity
-    `scl_slope`/`scl_inter`, returns `float32` scaled intensities.
+    `src` may be raw `.tmz` bytes, a local `.tmz` file, a lightweight `TMZS3`
+    stub `.tmz` file, or an `s3://` / `http(s)://` URI. If `dst` is provided,
+    writes the restored `.nii` or `.nii.gz` file. When `apply_scaling=True` and
+    the NIfTI header declares a non-identity `scl_slope`/`scl_inter`, returns
+    `float32` scaled intensities.
     """
-    raw = src if isinstance(src, (bytes, bytearray, memoryview)) else Path(src).read_bytes()
-    raw_bytes = bytes(raw)
+    raw_bytes = resolve_tmz_bytes(src, client=s3_client)
     info = _tomoz.info(raw_bytes)
     hdr = header_from_metadata(info["metadata"])
     arr = _tomoz.decode(

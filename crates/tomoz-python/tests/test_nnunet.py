@@ -224,3 +224,142 @@ def test_convert_refuses_unsupported_datatypes_before_writing(tmp_path: Path):
     (src / "imagesTr" / "case02_0000.nii").write_bytes(bytes(bad) + good.tobytes())
     with pytest.raises(UnsupportedDatasetError, match="bitpix 8 does not match int16"):
         convert_raw_dataset(src, dst)
+
+
+def test_s3_disk_cache_lru_eviction(tmp_path: Path):
+    import time
+
+    from tomoz.s3 import S3DiskCache
+
+    cache = S3DiskCache(tmp_path / "cache", max_bytes=250)
+    cache.put("k1", b"a" * 100)
+    time.sleep(0.02)
+    cache.put("k2", b"b" * 100)
+    time.sleep(0.02)
+    assert cache.get("k1") == b"a" * 100  # touches k1 so k2 is now oldest
+    time.sleep(0.02)
+    cache.put("k3", b"c" * 100)  # total 300 > 250 -> evicts k2
+    assert cache.get("k2") is None
+    assert cache.get("k1") == b"a" * 100
+    assert cache.get("k3") == b"c" * 100
+
+
+def test_tomoz_io_s3_direct_and_stub_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Tests upload-s3, link-s3 (TMZS3 stubs), direct s3:// reads/writes and
+    bounded LRU caching against a local S3 server (or live tomoz-gateway)."""
+    import http.server
+    import threading
+    import urllib.parse
+
+    from tomoz.nnunet import link_s3_dataset, upload_raw_dataset_s3
+    from tomoz.s3 import S3Client, is_s3_stub_file
+
+    store: dict[str, bytes] = {}
+    auth_headers: list[str] = []
+
+    class MiniS3Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_PUT(self) -> None:
+            auth_headers.append(self.headers.get("Authorization", ""))
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).lstrip("/")
+            store[path] = body
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            auth_headers.append(self.headers.get("Authorization", ""))
+            parsed = urllib.parse.urlsplit(self.path)
+            path = urllib.parse.unquote(parsed.path).lstrip("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("list-type") == ["2"]:
+                bucket = path.split("/", 1)[0]
+                prefix = qs.get("prefix", [""])[0]
+                items = "".join(
+                    f"<Contents><Key>{k[len(bucket) + 1 :]}</Key></Contents>"
+                    for k in sorted(store)
+                    if k.startswith(f"{bucket}/{prefix}")
+                )
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    f"<IsTruncated>false</IsTruncated>{items}</ListBucketResult>"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+                return
+            if path not in store:
+                self.send_response(404)
+                self.end_headers()
+                return
+            data = store[path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MiniS3Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        monkeypatch.setenv("TOMOZ_S3_ENDPOINT", endpoint)
+        monkeypatch.setenv("TOMOZ_S3_ACCESS_KEY_ID", "AKIAEXAMPLE")
+        monkeypatch.setenv("TOMOZ_S3_SECRET_ACCESS_KEY", "SECRETEXAMPLE")
+        monkeypatch.setenv("TOMOZ_S3_CACHE_DIR", str(tmp_path / "s3cache"))
+
+        # Build and convert a 2-case raw dataset locally.
+        src = tmp_path / "Dataset009_Raw"
+        tmz_dir = tmp_path / "Dataset009_TMZ"
+        (src / "imagesTr").mkdir(parents=True)
+        (src / "labelsTr").mkdir(parents=True)
+        img = _sample_volume(seed=11, shape=(4, 12, 16), dtype=np.int16)
+        seg = (_sample_volume(seed=12, shape=(4, 12, 16), dtype=np.uint8) % 3).astype(np.uint8)
+        raw_hdr_i, _ = build_header(img.shape, img.dtype, spacing_zyx=(2.0, 0.75, 0.75))
+        raw_hdr_s, _ = build_header(seg.shape, seg.dtype, spacing_zyx=(2.0, 0.75, 0.75))
+        write_nifti(src / "imagesTr" / "case01_0000.nii.gz", img, parse_header(raw_hdr_i))
+        write_nifti(src / "labelsTr" / "case01.nii.gz", seg, parse_header(raw_hdr_s))
+        (src / "dataset.json").write_text(
+            json.dumps({"file_ending": ".nii.gz", "labels": {"bg": 0}}),
+            encoding="utf-8",
+        )
+
+        convert_raw_dataset(src, tmz_dir, profile="turbo")
+        uploaded = upload_raw_dataset_s3(tmz_dir, "s3://med/Dataset009", endpoint=endpoint)
+        assert uploaded == 3
+
+        # 1. Direct s3:// read & write in TomozIO
+        io = TomozIO()
+        got_img, props = io.read_images(["s3://med/Dataset009/imagesTr/case01_0000.tmz"])
+        assert got_img.dtype == np.float32
+        assert np.array_equal(got_img[0], img.astype(np.float32))
+        assert props["spacing"] == [2.0, 0.75, 0.75]
+        got_seg, _ = io.read_seg("s3://med/Dataset009/labelsTr/case01.tmz")
+        assert np.array_equal(got_seg[0], seg.astype(np.float32))
+        io.write_seg(got_seg, "s3://med/Dataset009/preds/case01.tmz", props)
+        round_pred, _ = io.read_seg("s3://med/Dataset009/preds/case01.tmz")
+        assert np.array_equal(round_pred, got_seg)
+
+        # 2. Lightweight TMZS3 stub mirror for nnUNetv2_plan_and_preprocess
+        stub_dir = tmp_path / "nnUNet_raw_stubs" / "Dataset009"
+        linked = link_s3_dataset("s3://med/Dataset009", stub_dir, endpoint=endpoint)
+        assert linked >= 2
+        img_stub = stub_dir / "imagesTr" / "case01_0000.tmz"
+        assert is_s3_stub_file(img_stub)
+        assert img_stub.stat().st_size < 256  # tiny stub, not the full volume
+        stub_img, stub_props = io.read_images([str(img_stub)])
+        assert np.array_equal(stub_img, got_img)
+        assert stub_props["spacing"] == [2.0, 0.75, 0.75]
+        assert verify_raw_dataset(stub_dir, s3_client=S3Client(endpoint=endpoint)) >= 2
+        # Verify AWS4-HMAC-SHA256 signing headers were sent.
+        assert any(h.startswith("AWS4-HMAC-SHA256 ") for h in auth_headers)
+    finally:
+        server.shutdown()
+        server.server_close()

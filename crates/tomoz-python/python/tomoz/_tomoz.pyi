@@ -21,6 +21,8 @@ def encode(
     profile: str = "balanced",
     models: Models | None = None,
     threads: int | None = None,
+    version: int | None = None,
+    rgb: bool = False,
 ) -> bytes: ...
 def decode(
     data: bytes,

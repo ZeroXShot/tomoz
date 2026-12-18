@@ -6,7 +6,7 @@
 True
 """
 
-from . import nifti, nnunet
+from . import nifti, nnunet, s3
 from ._tomoz import (
     Models,
     __version__,
@@ -30,5 +30,6 @@ __all__ = [
     "nifti",
     "nnunet",
     "pack_dicom",
+    "s3",
     "unpack_dicom",
 ]

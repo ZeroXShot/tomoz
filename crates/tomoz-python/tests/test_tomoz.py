@@ -52,12 +52,53 @@ def test_profiles():
     for profile in ("fast", "balanced", "max"):
         data = tomoz.encode(v, profile=profile)
         info = tomoz.info(data)
+        assert info["version"] == 1
+        assert info["channels"] == 1
         seen.add((info["model_2d"], info["model_3d"]))
         assert np.array_equal(tomoz.decode(data), v)
         assert tomoz.builtin_models(profile=profile)["3d"] == tomoz.builtin_models(profile)["3d"]
     assert len(seen) == 3
+    # TMZ2 turbo and neural v2
+    turbo = tomoz.encode(v, profile="turbo")
+    tinfo = tomoz.info(turbo)
+    assert tinfo["version"] == 2
+    assert tinfo["predictor"] == "turbo"
+    assert np.array_equal(tomoz.decode(turbo), v)
+    v2_fast = tomoz.encode(v, profile="fast", version=2)
+    finfo = tomoz.info(v2_fast)
+    assert finfo["version"] == 2
+    assert finfo["predictor"] == "neural"
+    assert np.array_equal(tomoz.decode(v2_fast), v)
     with pytest.raises(ValueError):
         tomoz.encode(v, profile="invalid")
+
+
+def test_rgb_ycocgr_and_16bit_roundtrip():
+    rng = np.random.default_rng(7)
+    rgb8 = rng.integers(0, 256, size=(4, 20, 28, 3), dtype=np.uint8)
+    for profile in ("turbo", "fast"):
+        data = tomoz.encode(rgb8, slab=2, profile=profile)
+        info = tomoz.info(data)
+        assert info["version"] == 2
+        assert info["channels"] == 3
+        assert info["color_transform"] == "ycocg-r"
+        assert info["shape"] == (4, 20, 28, 3)
+        back = tomoz.decode(data)
+        assert back.dtype == np.uint8
+        assert np.array_equal(back, rgb8)
+        part = tomoz.decode_slices(data, 1, 3)
+        assert np.array_equal(part, rgb8[1:3])
+
+    # Single 2-D RGB image via rgb=True
+    img2d = rgb8[0]
+    data2d = tomoz.encode(img2d, profile="turbo", rgb=True)
+    assert np.array_equal(tomoz.decode(data2d)[0], img2d)
+
+    # Full 16-bit RGB uses direct planes (no i16 overflow)
+    rgb16 = rng.integers(0, 65536, size=(2, 16, 20, 3), dtype=np.uint16)
+    data16 = tomoz.encode(rgb16, profile="turbo")
+    assert tomoz.info(data16)["color_transform"] == "none"
+    assert np.array_equal(tomoz.decode(data16), rgb16)
 
 
 def test_errors():

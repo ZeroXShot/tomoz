@@ -8,7 +8,7 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods}
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
-use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelKind, ModelSet, Profile, Volume};
+use tomoz_codec::{DecodeOptions, EncodeOptions, FormatVersion, Model, ModelKind, ModelSet, Profile, Volume};
 
 /// A pair of predictor models (2-D and 3-D).
 #[pyclass(name = "Models", module = "tomoz", frozen, skip_from_py_object)]
@@ -48,8 +48,32 @@ fn parse_profile(profile: &str) -> PyResult<Profile> {
     profile.parse().map_err(codec_err)
 }
 
-fn models(profile: &str, m: Option<&PyModels>) -> PyResult<ModelSet> {
-    if let Some(m) = m { Ok(m.set.clone()) } else { Ok(ModelSet::for_profile(parse_profile(profile)?)) }
+fn encode_options(
+    profile: &str,
+    m: Option<&PyModels>,
+    slab: u16,
+    stripe: u16,
+    packing: bool,
+    threads: Option<usize>,
+    version: Option<u16>,
+) -> PyResult<EncodeOptions> {
+    let mut opts = if let Some(m) = m {
+        EncodeOptions::with_models(m.set.clone())
+    } else {
+        EncodeOptions::with_profile(parse_profile(profile)?)
+    };
+    opts.slab = slab;
+    opts.stripe = stripe;
+    opts.packing = packing;
+    opts.threads = threads;
+    if let Some(v) = version {
+        opts.version = match v {
+            1 => FormatVersion::V1,
+            2 => FormatVersion::V2,
+            _ => return Err(PyValueError::new_err(format!("unsupported container version {v} (expected 1 or 2)"))),
+        };
+    }
+    Ok(opts)
 }
 
 fn registry(m: Option<&PyModels>) -> Vec<Model> {
@@ -66,32 +90,55 @@ fn codec_err(e: tomoz_codec::Error) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-/// Converts a 2-D or 3-D integer array directly to 16-bit [`Volume`] storage.
-fn to_volume(array: &Bound<'_, PyAny>, bits: Option<u8>) -> PyResult<Volume> {
-    let shape = |a: &[usize]| -> PyResult<(usize, usize, usize)> {
+/// Converts a 2-D/3-D grayscale or 3-D/4-D RGB integer array directly to 16-bit [`Volume`] storage.
+fn to_volume(array: &Bound<'_, PyAny>, bits: Option<u8>, rgb: bool) -> PyResult<Volume> {
+    let shape = |a: &[usize]| -> PyResult<(usize, usize, usize, bool)> {
         match *a {
-            [h, w] => Ok((1, h, w)),
-            [z, h, w] => Ok((z, h, w)),
-            _ => Err(PyValueError::new_err("expected a 2-D (rows, columns) or 3-D (slices, rows, columns) array")),
+            [h, w] if !rgb => Ok((1, h, w, false)),
+            [h, w, 3] if rgb => Ok((1, h, w, true)),
+            [z, h, w] if !rgb => Ok((z, h, w, false)),
+            [z, h, w, 3] => Ok((z, h, w, true)),
+            _ if rgb => Err(PyValueError::new_err(
+                "expected an RGB array of shape (rows, columns, 3) or (slices, rows, columns, 3)",
+            )),
+            _ => Err(PyValueError::new_err(
+                "expected a 2-D (rows, columns), 3-D (slices, rows, columns) or 4-D RGB (slices, rows, columns, 3) array",
+            )),
         }
     };
     if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, u8>>() {
-        let (d, h, w) = shape(a.shape())?;
+        let (d, h, w, is_rgb) = shape(a.shape())?;
         let samples: Vec<u16> = a.as_array().iter().map(|&v| u16::from(v)).collect();
-        return Volume::from_u16_vec(d, h, w, bits.unwrap_or(8), samples).map_err(codec_err);
+        return if is_rgb {
+            Volume::from_u16_rgb(d, h, w, bits.unwrap_or(8), samples)
+        } else {
+            Volume::from_u16_vec(d, h, w, bits.unwrap_or(8), samples)
+        }
+        .map_err(codec_err);
     }
     if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, i8>>() {
-        let (d, h, w) = shape(a.shape())?;
+        let (d, h, w, is_rgb) = shape(a.shape())?;
+        if is_rgb {
+            return Err(PyTypeError::new_err("RGB volumes must be unsigned (uint8 or uint16)"));
+        }
         let samples: Vec<i16> = a.as_array().iter().map(|&v| i16::from(v)).collect();
         return Volume::from_i16_vec(d, h, w, bits.unwrap_or(8), samples).map_err(codec_err);
     }
     if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, u16>>() {
-        let (d, h, w) = shape(a.shape())?;
+        let (d, h, w, is_rgb) = shape(a.shape())?;
         let samples: Vec<u16> = a.as_array().iter().copied().collect();
-        return Volume::from_u16_vec(d, h, w, bits.unwrap_or(16), samples).map_err(codec_err);
+        return if is_rgb {
+            Volume::from_u16_rgb(d, h, w, bits.unwrap_or(16), samples)
+        } else {
+            Volume::from_u16_vec(d, h, w, bits.unwrap_or(16), samples)
+        }
+        .map_err(codec_err);
     }
     if let Ok(a) = array.extract::<PyReadonlyArrayDyn<'_, i16>>() {
-        let (d, h, w) = shape(a.shape())?;
+        let (d, h, w, is_rgb) = shape(a.shape())?;
+        if is_rgb {
+            return Err(PyTypeError::new_err("RGB volumes must be unsigned (uint8 or uint16)"));
+        }
         let samples: Vec<i16> = a.as_array().iter().copied().collect();
         return Volume::from_i16_vec(d, h, w, bits.unwrap_or(16), samples).map_err(codec_err);
     }
@@ -99,6 +146,16 @@ fn to_volume(array: &Bound<'_, PyAny>, bits: Option<u8>) -> PyResult<Volume> {
 }
 
 fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
+    if v.is_rgb() {
+        let shape = [v.depth(), v.height(), v.width(), 3];
+        return if v.bits() <= 8 {
+            let data: Vec<u8> = v.as_u16().expect("unsigned").iter().map(|&s| s as u8).collect();
+            Ok(PyArray1::<u8>::from_vec(py, data).reshape(shape)?.into_any())
+        } else {
+            let data = v.into_u16().expect("unsigned");
+            Ok(PyArray1::<u16>::from_vec(py, data).reshape(shape)?.into_any())
+        };
+    }
     let shape = [v.depth(), v.height(), v.width()];
     match (v.bits() <= 8, v.signed()) {
         (true, false) => {
@@ -121,13 +178,15 @@ fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
     }
 }
 
-/// Compresses a volume (2-D or 3-D array of uint8, int8, uint16 or int16).
+/// Compresses a volume (2-D/3-D grayscale or 4-D RGB `(Z, H, W, 3)` array,
+/// or `(H, W, 3)` with `rgb=True`).
 ///
 /// `bits` declares the significant bits (default: the width of the dtype);
 /// `metadata` is stored verbatim in the container; `profile` selects a
-/// built-in predictor (`"fast"`, `"balanced"` or `"max"`).
+/// built-in predictor (`"turbo"`, `"fast"`, `"balanced"` or `"max"`);
+/// `version` selects `1` (`TMZ1`) or `2` (`TMZ2`, automatic for `"turbo"` and RGB).
 #[pyfunction]
-#[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, profile="balanced", models=None, threads=None))]
+#[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, profile="balanced", models=None, threads=None, version=None, rgb=false))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -140,10 +199,11 @@ fn encode<'py>(
     profile: &str,
     models: Option<&PyModels>,
     threads: Option<usize>,
+    version: Option<u16>,
+    rgb: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let volume = to_volume(array, bits)?;
-    let set = self::models(profile, models)?;
-    let options = EncodeOptions { slab, stripe, packing, threads, ..EncodeOptions::with_models(set) };
+    let volume = to_volume(array, bits, rgb)?;
+    let options = encode_options(profile, models, slab, stripe, packing, threads, version)?;
     let metadata = metadata.unwrap_or_default().to_vec();
     let bytes = py.detach(|| tomoz_codec::encode_with_metadata(&volume, &metadata, &options)).map_err(codec_err)?;
     Ok(PyBytes::new(py, &bytes))
@@ -207,7 +267,15 @@ fn decode_slices<'py>(
 fn info<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
     let h = tomoz_codec::inspect(data).map_err(codec_err)?;
     let d = PyDict::new(py);
-    d.set_item("shape", (h.depth, h.height, h.width))?;
+    d.set_item("version", h.version)?;
+    if h.channels == 1 {
+        d.set_item("shape", (h.depth, h.height, h.width))?;
+    } else {
+        d.set_item("shape", (h.depth, h.height, h.width, h.channels))?;
+    }
+    d.set_item("channels", h.channels)?;
+    d.set_item("predictor", h.predictor.as_str())?;
+    d.set_item("color_transform", h.color_transform.as_str())?;
     d.set_item("bits", h.bits)?;
     d.set_item("signed", h.signed)?;
     d.set_item("histogram_packing", h.packed())?;
@@ -218,7 +286,7 @@ fn info<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("model_3d", h.model_3d.to_string())?;
     d.set_item("sha256", h.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
     d.set_item("metadata", PyBytes::new(py, &h.metadata))?;
-    let samples = u64::from(h.depth) * u64::from(h.height) * u64::from(h.width);
+    let samples = u64::from(h.depth) * u64::from(h.height) * u64::from(h.width) * u64::from(h.channels);
     d.set_item("bits_per_sample", data.len() as f64 * 8.0 / samples as f64)?;
     Ok(d)
 }
@@ -235,9 +303,8 @@ fn pack_dicom<'py>(
     profile: &str,
     models: Option<&PyModels>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let set = self::models(profile, models)?;
-    let options =
-        tomoz_archive::PackOptions { zstd_level, ..tomoz_archive::PackOptions::new(EncodeOptions::with_models(set)) };
+    let codec = encode_options(profile, models, 32, 512, true, None, None)?;
+    let options = tomoz_archive::PackOptions { zstd_level, ..tomoz_archive::PackOptions::new(codec) };
     let (bytes, report) = py
         .detach(|| {
             let refs: Vec<(String, &[u8])> = files.iter().map(|(n, b)| (n.clone(), b.as_slice())).collect();

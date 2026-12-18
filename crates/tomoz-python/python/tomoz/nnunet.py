@@ -44,6 +44,13 @@ from .nifti import (
     read_nifti_header,
     write_nifti,
 )
+from .s3 import (
+    S3Client,
+    is_remote_uri,
+    parse_s3_uri,
+    resolve_tmz_bytes,
+    write_s3_stub,
+)
 
 try:
     from nnunetv2.imageio.base_reader_writer import BaseReaderWriter as _BaseReaderWriter
@@ -99,12 +106,22 @@ def _select_seg_dtype(seg: np.ndarray) -> np.dtype[Any]:
 class TomozIO(_BaseReaderWriter):
     """nnU-Net v2 ``BaseReaderWriter`` for NIfTI-tagged Tomoz (`.tmz`) files.
 
+    Supports local `.tmz` files, direct ``s3://`` / ``http(s)://`` URIs (e.g.
+    against ``tomoz-gateway``), and lightweight ``TMZS3`` pointer stubs created
+    by ``python -m tomoz.nnunet link-s3`` so ``nnUNetv2_plan_and_preprocess``
+    streams datasets on demand without duplicating them on local disk.
+
     Set ``"file_ending": ".tmz"`` and ``"overwrite_image_reader_writer": "TomozIO"``
     in ``dataset.json`` after running ``python -m tomoz.nnunet install``.
     """
 
     supported_file_endings: ClassVar[list[str]] = [".tmz"]
     profile: ClassVar[str] = "balanced"
+    s3_client: S3Client | None = None
+
+    def __init__(self, *, s3_client: S3Client | None = None) -> None:
+        if s3_client is not None:
+            self.s3_client = s3_client
 
     def read_images(
         self,
@@ -116,7 +133,7 @@ class TomozIO(_BaseReaderWriter):
         spacings: list[tuple[float, float, float]] = []
         first_hdr: NiftiHeader | None = None
         for fname in image_fnames:
-            arr, hdr = decode_nifti(fname, apply_scaling=True)
+            arr, hdr = decode_nifti(fname, apply_scaling=True, s3_client=self.s3_client)
             if first_hdr is None:
                 first_hdr = hdr
             elif arr.shape != images[0].shape:
@@ -134,7 +151,7 @@ class TomozIO(_BaseReaderWriter):
         return stacked, _properties_from_header(first_hdr)
 
     def read_seg(self, seg_fname: str) -> tuple[np.ndarray, dict[str, Any]]:
-        arr, hdr = decode_nifti(seg_fname, apply_scaling=False)
+        arr, hdr = decode_nifti(seg_fname, apply_scaling=False, s3_client=self.s3_client)
         # Match SimpleITKIO/NibabelIO (float32): nnU-Net v2's crop_to_nonzero
         # assigns -1 in place, which raises OverflowError on uint8 under NumPy 2.
         return arr[np.newaxis, ...].astype(np.float32, copy=False), _properties_from_header(hdr)
@@ -176,6 +193,12 @@ class TomozIO(_BaseReaderWriter):
         )
         hdr = parse_header(raw_hdr)
 
+        if is_remote_uri(output_fname):
+            encoded = _tomoz.encode(arr_int, metadata=hdr.to_metadata(), profile=self.profile)
+            client = self.s3_client or S3Client()
+            client.put_bytes(output_fname, encoded)
+            return
+
         out_path = Path(output_fname)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if out_path.name.endswith((".nii", ".nii.gz")):
@@ -195,7 +218,9 @@ class UnsupportedDatasetError(ValueError):
         self.problems = problems
         shown = "; ".join(f"{name}: {why}" for name, why in problems[:5])
         more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
-        super().__init__(f"{len(problems)} NIfTI file(s) cannot be converted, nothing was written: {shown}{more}")
+        super().__init__(
+            f"{len(problems)} NIfTI file(s) cannot be converted, nothing was written: {shown}{more}"
+        )
 
 
 @dataclass
@@ -235,6 +260,7 @@ def convert_raw_dataset(
     profile: str = "balanced",
     models: Any = None,
     threads: int | None = None,
+    version: int | None = None,
     overwrite: bool = False,
 ) -> ConversionReport:
     """Converts an `nnUNet_raw/DatasetXXX` folder from `.nii`/`.nii.gz` to `.tmz`.
@@ -296,6 +322,7 @@ def convert_raw_dataset(
                 profile=profile,
                 models=models,
                 threads=threads,
+                version=version,
             )
             out_file.write_bytes(encoded)
             if verify:
@@ -320,12 +347,18 @@ def convert_raw_dataset(
     return report
 
 
-def verify_raw_dataset(dataset_dir: str | Path, *, models: Any = None, threads: int | None = None) -> int:
-    """Verifies SHA-256 integrity and NIfTI headers of every `.tmz` file in a dataset."""
+def verify_raw_dataset(
+    dataset_dir: str | Path,
+    *,
+    models: Any = None,
+    threads: int | None = None,
+    s3_client: S3Client | None = None,
+) -> int:
+    """Verifies SHA-256 integrity and NIfTI headers of every `.tmz` file (or `TMZS3` stub) in a dataset."""
     root = Path(dataset_dir)
     checked = 0
     for path in sorted(root.rglob("*.tmz")):
-        raw = path.read_bytes()
+        raw = resolve_tmz_bytes(path, client=s3_client)
         info = _tomoz.info(raw)
         hdr = header_from_metadata(info["metadata"])
         arr = _tomoz.decode(raw, verify=True, models=models, threads=threads)
@@ -333,6 +366,84 @@ def verify_raw_dataset(dataset_dir: str | Path, *, models: Any = None, threads: 
             raise ValueError(f"{path}: decoded shape {arr.shape} != NIfTI header shape {hdr.shape_zyx}")
         checked += 1
     return checked
+
+
+def upload_raw_dataset_s3(
+    src_dir: str | Path,
+    s3_uri: str,
+    *,
+    client: S3Client | None = None,
+    endpoint: str | None = None,
+    region: str | None = None,
+) -> int:
+    """Uploads a converted `.tmz` `nnUNet_raw/DatasetXXX` directory to S3 / `tomoz-gateway`."""
+    root = Path(src_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"dataset directory does not exist: {root}")
+    bucket, prefix = parse_s3_uri(s3_uri)
+    prefix = prefix.rstrip("/")
+    c = client or S3Client(endpoint=endpoint, region=region)
+    uploaded = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        key = f"{prefix}/{rel}" if prefix else rel
+        c.put_bytes(f"s3://{bucket}/{key}", path.read_bytes())
+        uploaded += 1
+    return uploaded
+
+
+def link_s3_dataset(
+    s3_uri: str,
+    dst_dir: str | Path,
+    *,
+    client: S3Client | None = None,
+    endpoint: str | None = None,
+    region: str | None = None,
+    overwrite: bool = False,
+) -> int:
+    """Creates a local `nnUNet_raw/DatasetXXX` mirror of lightweight `TMZS3` `.tmz` stubs.
+
+    Downloads `dataset.json` (ensuring `file_ending == ".tmz"` and
+    `overwrite_image_reader_writer == "TomozIO"`) and writes ~90-byte `TMZS3`
+    pointer stubs for every remote `.tmz` object so `nnUNetv2_plan_and_preprocess`
+    streams volumes directly from `tomoz-gateway` / S3 without duplicating the
+    raw dataset on the GPU node's local disk.
+    """
+    dst = Path(dst_dir)
+    if dst.exists() and any(dst.iterdir()) and not overwrite:
+        raise FileExistsError(f"destination directory is not empty: {dst} (pass overwrite=True to replace)")
+    bucket, prefix = parse_s3_uri(s3_uri)
+    prefix_clean = prefix.rstrip("/")
+    prefix_slash = f"{prefix_clean}/" if prefix_clean else ""
+    c = client or S3Client(endpoint=endpoint, region=region)
+    keys = c.list_objects(s3_uri)
+    if not keys:
+        raise FileNotFoundError(f"no objects found under {s3_uri}")
+    dst.mkdir(parents=True, exist_ok=True)
+    linked = 0
+    ep = endpoint or c.endpoint or None
+    reg = region or c.region or None
+    for key in keys:
+        rel = key[len(prefix_slash) :] if prefix_slash and key.startswith(prefix_slash) else key
+        if not rel or rel.endswith("/") or ".." in Path(rel).parts:
+            continue
+        obj_uri = f"s3://{bucket}/{key}"
+        out_path = dst / rel
+        if rel == "dataset.json":
+            meta = json.loads(c.get_bytes(obj_uri).decode("utf-8"))
+            meta["file_ending"] = ".tmz"
+            meta["overwrite_image_reader_writer"] = "TomozIO"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        elif rel.endswith(".tmz"):
+            write_s3_stub(out_path, obj_uri, endpoint=ep, region=reg)
+            linked += 1
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(c.get_bytes(obj_uri))
+    return linked
 
 
 def install_reader(imageio_dir: str | Path | None = None) -> Path:
@@ -405,9 +516,10 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument(
         "--profile",
         default="balanced",
-        choices=("fast", "balanced", "max"),
+        choices=("turbo", "fast", "balanced", "max"),
         help="built-in predictor profile (default: balanced)",
     )
+    p_conv.add_argument("--v2", action="store_true", help="write TMZ2 (4-way rANS) containers")
     p_conv.add_argument("--threads", type=int, default=None, help="worker threads")
     p_conv.add_argument("--no-verify", action="store_true", help="skip round-trip verification")
     p_conv.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty destination")
@@ -415,6 +527,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ver = sub.add_parser("verify", help="verify SHA-256 and NIfTI headers of all .tmz files in a dataset")
     p_ver.add_argument("dataset", help="nnUNet_raw/DatasetXXX directory")
     p_ver.add_argument("--threads", type=int, default=None, help="worker threads")
+
+    p_up = sub.add_parser("upload-s3", help="upload a .tmz nnUNet_raw dataset to S3 / tomoz-gateway")
+    p_up.add_argument("src", help="local converted .tmz dataset directory")
+    p_up.add_argument("s3_uri", help="target s3://bucket/prefix URI")
+    p_up.add_argument("--endpoint", default=None, help="S3 / tomoz-gateway endpoint URL")
+    p_up.add_argument("--region", default=None, help="S3 region (default: us-east-1)")
+
+    p_link = sub.add_parser(
+        "link-s3",
+        help="create lightweight TMZS3 stub .tmz files pointing at S3 / tomoz-gateway",
+    )
+    p_link.add_argument("s3_uri", help="source s3://bucket/prefix URI")
+    p_link.add_argument(
+        "-o", "--out", required=True, help="local destination nnUNet_raw/DatasetXXX directory"
+    )
+    p_link.add_argument("--endpoint", default=None, help="S3 / tomoz-gateway endpoint URL")
+    p_link.add_argument("--region", default=None, help="S3 region (default: us-east-1)")
+    p_link.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty destination")
 
     args = parser.parse_args(argv)
     if args.command == "install":
@@ -435,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                 stripe=args.stripe,
                 profile=args.profile,
                 threads=args.threads,
+                version=2 if args.v2 else None,
                 overwrite=args.overwrite,
             )
         except UnsupportedDatasetError as e:
@@ -451,6 +582,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify":
         n = verify_raw_dataset(args.dataset, threads=args.threads)
         print(f"Verified {n} .tmz volumes in {args.dataset}: all checksums and NIfTI headers ok")
+        return 0
+    if args.command == "upload-s3":
+        n = upload_raw_dataset_s3(args.src, args.s3_uri, endpoint=args.endpoint, region=args.region)
+        print(f"Uploaded {n} files from {args.src} to {args.s3_uri}")
+        return 0
+    if args.command == "link-s3":
+        n = link_s3_dataset(
+            args.s3_uri,
+            args.out,
+            endpoint=args.endpoint,
+            region=args.region,
+            overwrite=args.overwrite,
+        )
+        print(f"Linked {n} remote .tmz volumes from {args.s3_uri} into {args.out}")
         return 0
     return 1
 
