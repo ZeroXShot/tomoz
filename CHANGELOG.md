@@ -7,6 +7,64 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+### Added
+
+- **Container v2 (`TMZ2`) with 4-way interleaved rANS & `Turbo` predictor:**
+  - `tomoz-entropy`: division-free 4-way interleaved 10-bit rANS coder
+    (`RansTable`, `RansEncoder`, `RansDecoder`) and 64-bit little-endian raw
+    bypass `BitWriter`/`BitReader` (`no_std`, 100 % safe Rust).
+  - `tomoz-codec`: `FormatVersion::V2`, `Predictor::Turbo` (analytical 3-D
+    gradient-blended MED/planar predictor), `Profile::Turbo` (`--profile turbo`
+    and `--v2` across CLI, gateway, Python and WebAssembly) with 4-strip column
+    parallelism. Reaches **64.1 / 90.5 MB/s** (1T) and **123.0 / 208.2 MB/s**
+    (4T, up to 265–275 MB/s on PET/2-D) while staying 8.0 % smaller than JPEG-LS
+    and 14.8 % smaller than HTJ2K on TCIA volumes; `fast` v2 reaches 34.2 /
+    87.3 MB/s decode (faster than JPEG-XL e7 even on 1 core), and `balanced` v2
+    is both slightly smaller and 20 % faster to decode than `balanced` v1.
+    `TMZ1` v1 containers stay 100 % bit-identical to v0.1–v0.3.5.
+- **Native lossless RGB medical imaging (`YCoCg-R`):**
+  - `tomoz-codec`: `Volume::new_rgb`, `Volume::from_u16_rgb`,
+    `ColorTransform::YCoCgR` exact reversible integer lifting for unsigned
+    1..=15-bit RGB (and direct planes for 16-bit RGB).
+  - `tomoz-dicom` & `tomoz-archive`: native 3-sample `RGB` extraction and
+    byte-exact reconstruction for both `PlanarConfiguration` 0 (interleaved)
+    and 1 (planar), stored in `TMZD` v2 (grayscale-only archives remain 100 %
+    `TMZD` v1 bit-identical).
+  - `tomoz-cli` (4-D `(Z, H, W, 3)` `.npy`), `tomoz-python` (`rgb=True` or 4-D
+    NumPy), and `tomoz-wasm` / web viewer true-color RGB rendering.
+- **Direct S3 / `tomoz-gateway` streaming for `nnU-Net v2` (`tomoz.s3`):**
+  - Pure-stdlib AWS SigV4 client (`S3Client`), bounded LRU disk cache
+    (`S3DiskCache`), and lightweight `TMZS3` pointer stubs (`upload-s3` and
+    `link-s3` CLI subcommands) so `TomozIO` and `nnUNetv2_plan_and_preprocess`
+    read directly from `s3://`, `http(s)://` or stub `.tmz` trees without
+    duplicating raw datasets on GPU worker disks.
+- **WebAssembly viewer: `.dcm`, `.nii`/`.nii.gz`, RGB & profile selector:**
+  - `tomoz-wasm`: exposes `tomoz_parse_dicom` (powered by `tomoz-dicom`),
+    `tomoz_decode_ex`, `tomoz_encode_ex` (RGB, `TMZ2`, profiles, opaque
+    metadata), and extended `tomoz_info`.
+  - Browser demo viewer: open or drag-and-drop single/multiple `.dcm` files or
+    entire DICOM folders (sorted anatomically by `ImagePositionPatient` /
+    `InstanceNumber`), `.nii` and `.nii.gz` (in-browser `DecompressionStream`,
+    preserving CLI-compatible `b"nifti1\0\0"` headers), `.npy` (grayscale & RGB)
+    and `.tmz`, with true-color RGB display and live `Turbo v2` / `Fast v2` /
+    `Balanced` / `Max` profile switching.
+
+### Fixed
+
+- **Gateway (`tomoz-gateway`, audit of 0.3.5):**
+  - Cap eager request-body `try_reserve_exact` to 16 MiB so a forged multi-GiB
+    `Content-Length` cannot force immediate physical allocation before payload
+    bytes arrive; ignore empty 0-byte frames when refreshing `BODY_IDLE_TIMEOUT`.
+  - Use monotonic `Instant` instead of wall-clock `SystemTime` in `Gateway::healthy()`.
+  - Check for existing stored files before creating `index.sqlite` so a refused
+    startup on a missing index never leaves an empty database behind, and gate
+    crash-leftover cleanup on empty buckets too; avoid double SHA-256 hashing
+    during compaction verification.
+- **Codec (`tomoz-codec`, audit of 0.3.5):** normalize `threads: Some(0)` to
+  `None` so `thread_pool(0)` never allocates a duplicate global Rayon pool.
+
 ## [0.3.5] - 2026-12-14
 
 ### Fixed

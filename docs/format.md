@@ -32,30 +32,34 @@ after row.
 ```text
 offset  size  field
      0     4  magic: 0x89 'T' 'M' 'Z'
-     4     2  format version (1)
-     6     2  flags: bit 0 histogram packing, bit 1 application metadata
+     4     2  format version (1 = TMZ1, 2 = TMZ2)
+     6     2  flags: bit 0 histogram packing (plane 0), bit 1 application metadata
      8     4  depth
     12     4  height
     16     4  width
     20     1  bits per sample (1..=16)
-    21     1  signed (0 or 1)
-    22     2  reserved (0)
-    24     4  offset (i32): the sample value of mapped value 0
-    28     4  max_mapped (i32): the largest mapped value
+    21     1  signed (0 or 1; must be 0 for RGB)
+    22     1  v1: reserved (0); v2: channels (1 = grayscale, 3 = RGB)
+    23     1  v1: reserved (0); v2: coding_mode (bit 0: 0=neural, 1=turbo;
+              bit 1: 0=none, 1=YCoCg-R)
+    24     4  offset (i32): the sample value of mapped value 0 (plane 0)
+    28     4  max_mapped (i32): the largest mapped value (plane 0)
     32     2  slab: slices per tile (> 0)
     34     2  stripe: rows per tile (> 0)
-    36     4  number of tiles
+    36     4  number of tiles (slabs × stripes × channels)
     40     4  length of the variable part (everything after offset 44)
-    44    16  identifier of the 2-D model
-    60    16  identifier of the 3-D model
+    44    16  identifier of the 2-D model (all zeros for Turbo)
+    60    16  identifier of the 3-D model (all zeros for Turbo)
     76    32  SHA-256 of the samples, each as a 16-bit little-endian integer
-   108     4  length p of the packing table (0 unless flag bit 0)
-   112     p  packing table (§1.3)
+   108     4  length p of the plane-0 packing table (0 unless flag bit 0)
+   112     p  plane-0 packing table (§1.3)
+     .     .  (v2 with channels == 3 only) for planes 1 and 2:
+              offset (i32), max_mapped (i32), packing_len (u32), packing table
      .     4  length m of the application metadata (0 unless flag bit 1)
      .     m  application metadata (opaque; at most 16 MiB)
      .  20×t  tile table, per tile: offset (u64, from the end of the header),
               length (u32), CRC-32C of the tile stream (u32), CRC-32C of the
-              tile's original samples as 16-bit little endian (u32)
+              tile's decoded plane samples as 16-bit little endian (u32)
      .     4  CRC-32C of every header byte before this field
 ```
 
@@ -214,6 +218,48 @@ written; `finish` shifts out 5 bytes. Bypass values of up to 32 bits are coded
   rates 4 and 7 (`p += (2^24 − p) >> rate` after a 0, `p −= p >> rate` after
   a 1); the coder uses `clamp((fast + slow) >> 10, 1, 2^15 − 1)`.
 
+### 1.7 Container v2 (`TMZ2`): 4-way interleaved rANS, Turbo predictor and lossless RGB
+
+Source: [`tile_v2.rs`](../crates/tomoz-codec/src/tile_v2.rs),
+[`color.rs`](../crates/tomoz-codec/src/color.rs),
+[`rans.rs`](../crates/tomoz-entropy/src/rans.rs),
+[`bits.rs`](../crates/tomoz-entropy/src/bits.rs).
+
+`TMZ2` (`version = 2`) keeps the same tile-indexed container structure,
+CRC-32C per tile, SHA-256 over the 16-bit LE samples and deterministic integer
+arithmetic as `TMZ1`, while replacing the serial per-symbol adaptive range
+coder with a block-based **4-way interleaved 10-bit rANS coder** (`M = 1024`,
+16-bit renormalisation, division-free reciprocal multiplication on encode and
+10-bit LUT on decode) paired with a separate **64-bit little-endian raw bypass
+bitbuffer**.
+
+- **4-strip column parallelism.** Tiles with `width ≥ 32` split each row into
+  4 column strips decoded in lockstep across 4 independent rANS lanes, breaking
+  the serial data dependency between adjacent pixels. Each rANS block covers a
+  contiguous batch of slices (targeting ≈ 1 M samples) with static per-block
+  frequency tables (up to 20 contexts of 16 tokens + 4 binary flat contexts)
+  serialised at the start of the block. Residuals are mapped to unsigned
+  integers via ZigZag (`2e` for `e ≥ 0`, `-2e - 1` for `e < 0`), eliminating
+  separate sign-context branches.
+- **Predictors (`coding_mode` bit 0).**
+  - `0` (`Neural`): runs the exact same deterministic integer MLP + linear head
+    (`fast`, `balanced` or `max` models) as `TMZ1`, coding residuals through
+    the 4-way rANS backend for higher decode throughput.
+  - `1` (`Turbo`): replaces the neural network with an integer 3-D
+    gradient-blended MED/planar analytical predictor (`W`, `N`, `NW`, `NE`,
+    `P`, `PW`, `PN`, `P2`), achieving 150–250+ MB/s on 4 cores with no neural
+    model required (`model_2d` and `model_3d` are all zeros).
+- **Lossless RGB (`channels = 3`, `coding_mode` bit 1).**
+  - For unsigned 1..=15-bit RGB (`coding_mode` bit 1 = `1`), each voxel is
+    transformed by exact integer **reversible YCoCg-R lifting**:
+    `Co = R − B`, `t = B + (Co >> 1)`, `Cg = G − t`, `Y = t + (Cg >> 1)`
+    (inverse: `t = Y − (Cg >> 1)`, `G = Cg + t`, `B = t − (Co >> 1)`,
+    `R = B + Co`), producing an unsigned `Y` plane (`u16`) and signed `Co`/`Cg`
+    planes (`i16`, range `[−(2^b − 1), 2^b − 1]`), each coded with its own
+    value mapping and tiles `(slab × stripes + stripe) × 3 + ch`.
+  - For 16-bit unsigned RGB (`coding_mode` bit 1 = `0`), `Co`/`Cg` would need
+    17 bits, so `R`, `G` and `B` are coded directly as three unsigned planes.
+
 ---
 
 ## 2. Model file (`.tzm`, TZM1)
@@ -272,18 +318,25 @@ leaves room for the rounding term.
 Source: [`tomoz-archive`](../crates/tomoz-archive/src/).
 
 An archive restores a set of files byte for byte. DICOM instances with
-native, uncompressed, one-sample 8- or 16-bit pixel data are grouped into
-*stacks* (same series, rows, columns, bits stored, signedness, orientation;
-each multi-frame instance on its own) ordered by position along the slice
-normal, then instance number, then SOP Instance UID. Each stack is a volume
-container (§1). Stacks whose spatial coherence is not established (some
-instance without a position) are coded with one tile per slice, so no image
-is predicted from another. Everything else is kept verbatim.
+native, uncompressed 8- or 16-bit grayscale pixel data or unsigned 3-sample
+`RGB` pixel data (`PlanarConfiguration` 0 or 1) are grouped into *stacks*
+(same series, rows, columns, samples per pixel, bits stored, signedness,
+orientation; each multi-frame instance on its own) ordered by position along
+the slice normal, then instance number, then SOP Instance UID. Each stack is a
+volume container (§1; grayscale stacks use the configured container version and
+RGB stacks use `TMZ2` with `YCoCg-R` for ≤ 15-bit or direct planes for 16-bit).
+Stacks whose spatial coherence is not established (some instance without a
+position) are coded with one tile per slice, so no image is predicted from
+another. Everything else is kept verbatim.
+
+Archives containing only grayscale coded instances write `version = 1` (100 %
+bit-identical to Tomoz 0.1–0.3.5). Archives that include at least one RGB coded
+instance write `version = 2` and use instance kind `2` for RGB entries.
 
 ```text
 offset  size  field
      0     4  magic: 0x89 'T' 'Z' 'D'
-     4     2  version (1)
+     4     2  version (1 = grayscale only, 2 = includes RGB coded instances)
      6     2  flags (0)
      8     4  instance count
     12     4  stack count
@@ -301,11 +354,12 @@ Instance table entry:
 8     size of the original file
 32    SHA-256 of the original file
 2+n   name (u16 length, UTF-8)
-1     kind: 0 stored, 1 coded
+1     kind: 0 stored, 1 coded (grayscale), 2 coded RGB (TMZD v2)
 stored: 8 offset, 8 length of its zstd frame in the stored-files section
 coded:  4 stack, 4 first slice, 4 frames, 4 rows, 4 columns,
         1 bits allocated, 1 bits stored, 1 high bit, 1 signed, 1 big endian,
         1 bit convention (0 zero, 1 sign-extended, 2 irregular),
+        [kind == 2 only: 1 samples per pixel (3), 1 planar configuration (0 or 1),]
         8 metadata offset, 8 prefix length, 8 suffix length, 4 trailing length
 ```
 

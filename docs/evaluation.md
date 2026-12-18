@@ -98,25 +98,39 @@ intervals:
 | HTJ2K | 5.171 | 16.1 % | [13.5, 18.8] | 37/37 | 121.4 | 260.6 |
 | zstd-19 | 6.320 | 31.2 % | [28.7, 33.6] | 37/37 | 1.9 | 261.9 |
 
-### Built-in predictor profiles (`fast`, `balanced`, `max`)
+### Built-in profiles and `TMZ2` (4-way rANS) across all 102 test series
 
-All three profiles are trained on the same 81 TCIA training volumes, none of
-which belongs to a test collection. The TCIA columns are reproduced byte for
-byte by `tomoz-lab profiles` (below): [`eval/tz1/profiles.csv`](../eval/tz1/profiles.csv)
-holds the size and the SHA-256 of every container, and every round trip is
-exact. The CHAOS and MosMedData columns and the JPEG-XL e9 reference come
-from the paper's extended evaluation; their data and scripts are not part of
-this repository, so they cannot be reproduced from it. Throughput is
-measured across all 37 TCIA series on Arm Neoverse-N1 (`neon-dot` kernel,
-actual sample byte width):
+All neural profiles (`fast`, `balanced`, `max`) are trained on the same 81 TCIA
+training volumes, none of which belongs to a test collection; `turbo` uses an
+analytical 3-D gradient-blended predictor with no neural weights. Every
+round-trip across all 102 series (37 TCIA, 20 CHAOS CT, 45 MosMedData CT-3) is
+verified bit-exact, and all 102 `balanced` (`TMZ1`) containers are byte-identical
+to Tomoz 0.1–0.3. Throughput is measured on the 6-volume speed subset (Arm
+Neoverse-N1, 4 cores, `neon-dot` kernel, 3-rep medians, 2 bytes/sample):
 
-| Profile | TCIA 37 | CT (12) | MR (9) | PET (6) | 2-D (10) | CHAOS (20) | MosMedData (45, 8 mm) | 1T Enc / Dec | 4T Enc / Dec |
-|---|---|---|---|---|---|---|---|---|---|
-| **`fast`** (`16`) | 4.479 | 4.293 | 5.154 | 3.291 | 4.806 | 4.322 (20/20 vs JXL e7) | 4.862 (44/45 vs JLS) | **21.0 / 21.0 MB/s** | **53.9 / 59.7 MB/s** |
-| **`balanced`** (`48×48`, default) | 4.392 | 4.166 | 5.052 | 3.218 | 4.772 | 4.158 (20/20 vs JXL e7) | 4.760 (45/45 vs JLS) | 13.9 / 13.9 MB/s | 37.8 / 39.9 MB/s |
-| **`max`** (`96×96`) | **4.363** | **4.121** | **5.011** | **3.205** | **4.763** | **4.122** (20/20, −9.4 % vs JXL e7) | **4.702** (**34/45**, −0.2 % vs JXL e7) | 8.4 / 8.4 MB/s | 23.7 / 24.4 MB/s |
-| JPEG-XL e7 (ref.) | 4.559 | 4.366 | 5.201 | 3.598 | 4.788 | 4.560 | 4.713 | 3.3 / 23.9 MB/s | – |
-| JPEG-XL e9 (ref.) | 4.536 | 4.297 | 5.169 | 3.581 | 4.825 | 4.487 | 4.673 | 0.8 / 23.9 MB/s | – |
+| Profile | TCIA CT (12) | MR (9) | PET (6) | 2-D (10) | CHAOS (20) | MosMedData (45, 8 mm) | 1T Enc / Dec | 4T Enc / Dec |
+|---|---|---|---|---|---|---|---|---|
+| **`turbo`** (`TMZ2`) | 4.412 | 5.310 | 3.399 | 4.879 | 4.451 | 4.990 | **64.1 / 90.5 MB/s** | **123.0 / 208.2 MB/s** |
+| **`fast`** (`TMZ2`) | 4.286 | 5.149 | 3.304 | 4.802 | 4.321 | 4.839 | 29.3 / 34.2 MB/s | 67.2 / 87.3 MB/s |
+| **`fast`** (`TMZ1`) | 4.293 | 5.154 | 3.291 | 4.806 | 4.322 | 4.862 | 25.1 / 25.4 MB/s | 57.7 / 65.9 MB/s |
+| **`balanced`** (`TMZ1`, default) | 4.166 | 5.052 | 3.218 | 4.772 | 4.158 | 4.760 | 17.0 / 17.2 MB/s | 41.0 / 44.6 MB/s |
+| **`balanced`** (`TMZ2`) | 4.152 | 5.049 | 3.235 | **4.760** | 4.151 | 4.737 | 19.0 / 20.8 MB/s | 44.4 / 53.7 MB/s |
+| **`max`** (`TMZ1`) | **4.121** | **5.011** | **3.205** | 4.763 | **4.122** | **4.702** (34/45 vs JXL e7) | 10.5 / 10.6 MB/s | 26.1 / 27.4 MB/s |
+| JPEG-XL e7 (ref.) | 4.366 | 5.201 | 3.597 | 4.788 | 4.560 | 4.713 | 3.4 / 25.7 MB/s | – |
+| JPEG-XL e9 (ref.) | 4.297 | 5.169 | 3.581 | 4.825 | 4.487 | 4.673 | 0.8 / 25.6 MB/s | – |
+| JPEG-LS (ref.) | 4.592 | 5.601 | 4.071 | 4.829 | 4.832 | 4.955 | 136.0 / 162.4 MB/s | – |
+
+- **Peak memory:** on an 83.9 MB CT (`ct-cptac-pda-00d2a916`, 160×512×512), CLI
+  peak RSS is **95.2 MiB** encode / **94.5 MiB** decode (`balanced` v1, 1T) and
+  **104.6 MiB** / **98.5 MiB** (`turbo` v2, 4T).
+- **Random access:** decoding one 8-slice slab of a 139-slice CT on 1 core takes
+  **301 ms** (`balanced` v1) or **51 ms** (`turbo` v2), vs 5321 ms / 942 ms for
+  the whole volume.
+- **Lossless RGB (`YCoCg-R`, synthetic 8-bit medical-style benchmarks):**
+  on a 1×1024×1024×3 H&E-like tile and a 16×512×512×3 endoscopy-like stack,
+  `TMZ2 balanced` reaches **4.72 / 2.87 bps** (`turbo`: 4.91 / 2.99 bps at
+  105 / 89 MB/s decode), beating PNG (5.18 / 3.28 bps) and HTJ2K (5.03 / 3.23
+  bps) and matching JPEG-XL e7 (4.68 / 2.76 bps) at ~11× faster encode.
 
 Across all 102 test volumes, `max` beats JPEG-XL e7 on **86/102** series
 (12/12 CT, 8/9 MR, 6/6 PET, 6/10 2-D, 20/20 CHAOS, 34/45 MosMedData), JPEG-LS

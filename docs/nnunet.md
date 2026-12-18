@@ -73,9 +73,9 @@ updated `dataset.json`:
 }
 ```
 
-Use `--profile fast` (maximum preprocessing throughput) or `--profile max`
-(minimum archive size), or omit `--profile` for the default balanced TZ1
-models.
+Use `--profile turbo` (`TMZ2`, 180–250 MB/s decode for fastest preprocessing),
+`--profile fast` (or `--profile fast --v2`), `--profile max` (minimum archive
+size), or omit `--profile` for the default balanced TZ1 models.
 
 ### 3. Preprocess and train normally
 
@@ -106,6 +106,48 @@ copies on decode.
 As a result, files produced by `tomoz encode scan.nii.gz -o scan.tmz` load
 directly in `TomozIO`, and files written by `TomozIO` decode byte-for-byte with
 `tomoz decode scan.tmz -o scan.nii`.
+
+## Streaming directly from S3 or `tomoz-gateway` (zero local dataset duplication)
+
+When datasets live in `tomoz-gateway` (or any S3-compatible bucket), you do
+not need to copy hundreds of gigabytes of `nnUNet_raw` onto a GPU worker's
+local SSD before running `nnUNetv2_plan_and_preprocess`:
+
+### 1. Upload the converted `.tmz` dataset once
+
+```sh
+export TOMOZ_S3_ENDPOINT=http://gateway:9000
+export TOMOZ_S3_ACCESS_KEY_ID=your-key
+export TOMOZ_S3_SECRET_ACCESS_KEY=your-secret
+
+python -m tomoz.nnunet upload-s3 \
+  "$nnUNet_raw/Dataset002_Task_TMZ" \
+  s3://datasets/Dataset002_Task_TMZ
+```
+
+### 2. Link lightweight `TMZS3` pointer stubs on each GPU node
+
+```sh
+python -m tomoz.nnunet link-s3 \
+  s3://datasets/Dataset002_Task_TMZ \
+  --out "$nnUNet_raw/Dataset002_Task_TMZ"
+```
+
+`link-s3` populates `imagesTr/`, `labelsTr/` and `dataset.json` with ~100-byte
+`TMZS3` stub `.tmz` files pointing at each remote object. Set an optional
+bounded LRU disk cache (`TOMOZ_S3_CACHE_DIR` / `TOMOZ_S3_CACHE_MAX_BYTES`,
+default 2 GiB) and run `nnUNetv2_plan_and_preprocess` as usual — `TomozIO`
+streams each `.tmz` on demand using pure-stdlib AWS SigV4 (zero extra Python
+dependencies):
+
+```sh
+export TOMOZ_S3_CACHE_DIR=/tmp/tomoz-s3-cache
+export TOMOZ_S3_CACHE_MAX_BYTES=4294967296   # 4 GiB LRU cap
+nnUNetv2_plan_and_preprocess -d 2 --verify_dataset_integrity
+```
+
+`TomozIO.read_images`, `read_seg`, `write_seg` and `decode_nifti` also accept
+`s3://bucket/key.tmz` and `http(s)://...` URIs directly in Python.
 
 ## Python API
 

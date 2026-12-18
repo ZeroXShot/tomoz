@@ -68,10 +68,11 @@ of the object. Archives carry a count of the objects that still refer to
 them.
 
 When an object arrives, the gateway parses its DICOM header. If the object is
-a DICOM instance whose pixel data Tomoz can code (native grayscale 8- or
-16-bit), it is recorded under its series (bucket + Series Instance UID) and
-the series' "last write" time is updated. Anything else — non-DICOM objects,
-compressed transfer syntaxes, colour images — is just stored.
+a DICOM instance whose pixel data Tomoz can code (native 8- or 16-bit grayscale
+or unsigned 3-sample RGB), it is recorded under its series (bucket + Series
+Instance UID) and the series' "last write" time is updated. Anything else —
+non-DICOM objects, compressed transfer syntaxes, non-RGB colour spaces — is
+just stored.
 
 ## Compaction
 
@@ -165,7 +166,7 @@ interval_seconds = 10
 workers = 1
 zstd_level = 19             # headers and stored files
 slab = 16                   # slices per tile: random-access granularity
-profile = "balanced"        # "fast", "balanced" (default) or "max"
+profile = "balanced"        # "turbo", "fast", "balanced" (default) or "max"
 
 [cache]
 max_bytes = 536870912       # 512 MiB
