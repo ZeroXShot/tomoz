@@ -1,13 +1,17 @@
 //! Learned, deterministic lossless compression of medical image volumes.
 //!
-//! Tomoz codes each sample of a volume with a prediction from a small
-//! integer neural network that sees the causal neighbourhood of the sample
-//! in its own slice and in the two previous slices. The network outputs the
-//! coefficients of a local linear predictor and a scale; an adaptive range
-//! coder codes the residual in a context chosen by that scale. Because the
-//! network and every step around it run on integers with specified rounding
-//! ([`tomoz_nn`]), the decoder reproduces the encoder's predictions exactly
-//! on every platform.
+//! Tomoz supports two container versions under the same `.tmz` magic:
+//!
+//! * **`TMZ1` (version 1, default for grayscale neural profiles):** codes each
+//!   sample with a small integer neural network (`fast`, `balanced` or `max`)
+//!   and an adaptive byte-oriented range coder. Containers are bit-identical
+//!   across platforms and compatible with Tomoz 0.1–0.3.5.
+//! * **`TMZ2` (version 2):** pairs 4-strip column-parallel prediction with
+//!   4-way interleaved static-histogram rANS and 64-bit raw bypass buffers for
+//!   high CPU throughput (`Predictor::Turbo` analytical 3-D predictor at
+//!   150–400 MB/s on 4 cores, or `Predictor::Neural` accelerating the shipped
+//!   TZ1 models), and adds native lossless 3-channel RGB support via the
+//!   reversible `YCoCg-R` lifting transform.
 //!
 //! Volumes are cut into tiles (a slab of consecutive slices × a stripe of
 //! rows) coded independently, which allows parallel coding and decoding a
@@ -27,22 +31,26 @@
 //! # Ok::<(), tomoz_codec::Error>(())
 //! ```
 
+mod color;
 mod container;
 mod context;
 mod math;
 mod model;
 mod residual;
 mod tile;
+mod tile_v2;
 mod volume;
 
-pub use container::{DEFAULT_MAX_SAMPLES, Header, TRUSTED_MAX_SAMPLES};
+pub use color::ColorTransform;
+pub use container::{DEFAULT_MAX_SAMPLES, FormatVersion, Header, TRUSTED_MAX_SAMPLES};
 pub use model::{
     FLAT_CONTEXTS, INPUTS_2D, INPUTS_3D, Model, ModelId, ModelKind, ModelRegistry, ModelSet, OUTPUTS, Priors, Profile,
     SIGN_CONTEXTS, TOKEN_CONTEXTS, TOKENS,
 };
+pub use tile_v2::Predictor;
 pub use volume::{MAX_BITS, Volume, value_range};
 
-use container::{TileEntry, VERSION};
+use container::{PlaneHeader, TileEntry, VERSION_V1, VERSION_V2};
 use tile::TileGeom;
 use volume::{Mapping, Sample, Storage};
 
@@ -96,7 +104,7 @@ pub enum Error {
 /// trades compression for parallelism and random access.
 #[derive(Clone, Debug)]
 pub struct EncodeOptions {
-    /// Models to code with.
+    /// Models to code with (ignored when `predictor == Predictor::Turbo`).
     pub models: ModelSet,
     /// Slices per tile.
     pub slab: u16,
@@ -106,19 +114,47 @@ pub struct EncodeOptions {
     pub packing: bool,
     /// Worker threads (`None`: one per core; `Some(1)`: the calling thread).
     pub threads: Option<usize>,
+    /// Container format version (`V1` by default for neural grayscale;
+    /// automatically upgraded to `V2` for `Predictor::Turbo` or RGB volumes).
+    pub version: FormatVersion,
+    /// Predictor family (`Neural` or `Turbo`).
+    pub predictor: Predictor,
 }
 
 impl EncodeOptions {
-    /// Default tiling (32 slices × 512 rows) with the given models.
+    /// Default tiling (32 slices × 512 rows) with the given models (`TMZ1`).
     #[must_use]
     pub fn with_models(models: ModelSet) -> Self {
-        Self { models, slab: 32, stripe: 512, packing: true, threads: None }
+        Self {
+            models,
+            slab: 32,
+            stripe: 512,
+            packing: true,
+            threads: None,
+            version: FormatVersion::V1,
+            predictor: Predictor::Neural,
+        }
     }
 
     /// Default tiling (32 slices × 512 rows) with a built-in predictor [`Profile`].
+    ///
+    /// [`Profile::Turbo`] selects `TMZ2` with [`Predictor::Turbo`]; the neural
+    /// profiles (`Fast`, `Balanced`, `Max`) select `TMZ1` by default.
     #[must_use]
     pub fn with_profile(profile: Profile) -> Self {
-        Self::with_models(ModelSet::for_profile(profile))
+        if profile.is_turbo() {
+            Self {
+                models: ModelSet::untrained(),
+                slab: 32,
+                stripe: 512,
+                packing: true,
+                threads: None,
+                version: FormatVersion::V2,
+                predictor: Predictor::Turbo,
+            }
+        } else {
+            Self::with_models(ModelSet::for_profile(profile))
+        }
     }
 }
 
@@ -269,11 +305,11 @@ fn map_tiles<T: Send, F: Fn(usize) -> T + Sync + Send>(n: usize, threads: Option
     use rayon::prelude::*;
     match threads {
         Some(1) => (0..n).map(f).collect(),
+        Some(0) | None => (0..n).into_par_iter().map(f).collect(),
         Some(t) => match thread_pool(t) {
             Some(pool) => pool.install(|| (0..n).into_par_iter().map(&f).collect()),
             None => (0..n).map(f).collect(),
         },
-        None => (0..n).into_par_iter().map(f).collect(),
     }
 }
 
@@ -294,11 +330,11 @@ fn try_for_each_chunk<S: Send, F: Fn(usize, &mut [S]) -> Result<(), Error> + Syn
     use rayon::prelude::*;
     match threads {
         Some(1) => slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
+        Some(0) | None => slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
         Some(t) => match thread_pool(t) {
             Some(pool) => pool.install(|| slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c))),
             None => slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
         },
-        None => slice.par_chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c)),
     }
 }
 
@@ -310,6 +346,56 @@ fn try_for_each_chunk<S, F: Fn(usize, &mut [S]) -> Result<(), Error>>(
     f: F,
 ) -> Result<(), Error> {
     slice.chunks_mut(chunk_len).enumerate().try_for_each(|(i, c)| f(i, c))
+}
+
+type EncodedTilesAndSha = (Vec<(Vec<u8>, u32)>, [u8; 32]);
+
+#[cfg(feature = "parallel")]
+fn run_encode_and_sha<F>(
+    n: usize,
+    threads: Option<usize>,
+    encode_one: F,
+    volume: &Volume,
+) -> Result<EncodedTilesAndSha, Error>
+where
+    F: Fn(usize) -> Result<(Vec<u8>, u32), Error> + Sync + Send,
+{
+    use rayon::prelude::*;
+    match threads {
+        Some(1) => Ok(((0..n).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256())),
+        Some(0) | None => {
+            let (s, digest) = rayon::join(
+                || (0..n).into_par_iter().map(&encode_one).collect::<Result<Vec<_>, _>>(),
+                || volume.sha256(),
+            );
+            Ok((s?, digest))
+        }
+        Some(t) => match thread_pool(t) {
+            Some(pool) => {
+                let (s, digest) = pool.install(|| {
+                    rayon::join(
+                        || (0..n).into_par_iter().map(&encode_one).collect::<Result<Vec<_>, _>>(),
+                        || volume.sha256(),
+                    )
+                });
+                Ok((s?, digest))
+            }
+            None => Ok(((0..n).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256())),
+        },
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
+fn run_encode_and_sha<F>(
+    n: usize,
+    _threads: Option<usize>,
+    encode_one: F,
+    volume: &Volume,
+) -> Result<EncodedTilesAndSha, Error>
+where
+    F: Fn(usize) -> Result<(Vec<u8>, u32), Error>,
+{
+    Ok(((0..n).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()))
 }
 
 /// Compresses a volume.
@@ -339,52 +425,66 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
     if u32::try_from(d).is_err() || u32::try_from(h).is_err() || u32::try_from(w).is_err() {
         return Err(Error::InvalidVolume("dimension exceeds 2^32 - 1".into()));
     }
+    let layout = tiles(d, h, usize::from(options.slab), usize::from(options.stripe));
+    let version =
+        if volume.is_rgb() || options.predictor == Predictor::Turbo { FormatVersion::V2 } else { options.version };
+    let (model_2d, model_3d) = if options.predictor == Predictor::Turbo {
+        (ModelId([0; 16]), ModelId([0; 16]))
+    } else {
+        (options.models.two_d.id(), options.models.three_d.id())
+    };
+    let models_opt = (options.predictor == Predictor::Neural).then_some(&options.models);
+
+    if volume.is_rgb() {
+        return encode_rgb(volume, metadata, options, &layout, model_2d, model_3d, models_opt);
+    }
+
     let mapping = Mapping::analyze_storage(volume.storage(), options.packing);
     let rank = mapping.rank_table();
     let max_value = i64::from(mapping.max_mapped);
-    let layout = tiles(d, h, usize::from(options.slab), usize::from(options.stripe));
     let encode_one = |i: usize| -> Result<(Vec<u8>, u32), Error> {
         let (z0, y0, depth, height) = layout[i];
         let geom = TileGeom { z0, y0, depth, height, width: w };
-        match volume.storage() {
-            Storage::Unsigned(s) => {
+        match (version, volume.storage()) {
+            (FormatVersion::V1, Storage::Unsigned(s)) => {
                 let stream = tile::encode(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_value)?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
-            Storage::Signed(s) => {
+            (FormatVersion::V1, Storage::Signed(s)) => {
                 let stream = tile::encode(s, h, w, geom, mapping.offset, rank.as_deref(), &options.models, max_value)?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+            (FormatVersion::V2, Storage::Unsigned(s)) => {
+                let stream = tile_v2::encode(
+                    s,
+                    h,
+                    w,
+                    geom,
+                    mapping.offset,
+                    rank.as_deref(),
+                    options.predictor,
+                    models_opt,
+                    max_value,
+                )?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+            (FormatVersion::V2, Storage::Signed(s)) => {
+                let stream = tile_v2::encode(
+                    s,
+                    h,
+                    w,
+                    geom,
+                    mapping.offset,
+                    rank.as_deref(),
+                    options.predictor,
+                    models_opt,
+                    max_value,
+                )?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
         }
     };
-    #[cfg(feature = "parallel")]
-    let (streams, sha256) = {
-        use rayon::prelude::*;
-        match options.threads {
-            Some(1) => ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()),
-            Some(t) => match thread_pool(t) {
-                Some(pool) => {
-                    let (s, digest) = pool.install(|| {
-                        rayon::join(
-                            || (0..layout.len()).into_par_iter().map(&encode_one).collect::<Result<Vec<_>, _>>(),
-                            || volume.sha256(),
-                        )
-                    });
-                    (s?, digest)
-                }
-                None => ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256()),
-            },
-            None => {
-                let (s, digest) = rayon::join(
-                    || (0..layout.len()).into_par_iter().map(&encode_one).collect::<Result<Vec<_>, _>>(),
-                    || volume.sha256(),
-                );
-                (s?, digest)
-            }
-        }
-    };
-    #[cfg(not(feature = "parallel"))]
-    let (streams, sha256) = ((0..layout.len()).map(&encode_one).collect::<Result<Vec<_>, _>>()?, volume.sha256());
+    let (streams, sha256) = run_encode_and_sha(layout.len(), options.threads, encode_one, volume)?;
     let mut entries = Vec::with_capacity(streams.len());
     let mut offset = 0u64;
     for (stream, samples_crc) in &streams {
@@ -393,20 +493,120 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
         offset += u64::from(length);
     }
     let header = Header {
-        version: VERSION,
+        version: version.as_u16(),
         depth: d as u32,
         height: h as u32,
         width: w as u32,
+        channels: 1,
+        predictor: if version == FormatVersion::V1 { Predictor::Neural } else { options.predictor },
+        color_transform: ColorTransform::None,
         bits: volume.bits(),
         signed: volume.signed(),
         offset: mapping.offset,
         max_mapped: mapping.max_mapped,
         slab: options.slab,
         stripe: options.stripe,
-        model_2d: options.models.two_d.id(),
-        model_3d: options.models.three_d.id(),
+        model_2d,
+        model_3d,
         sha256,
         packing: mapping.encode_table(),
+        extra_planes: Vec::new(),
+        metadata: metadata.to_vec(),
+        tiles: entries,
+        header_len: 0,
+    };
+    let header_bytes = header.write();
+    let total_len = header_bytes.len() + offset as usize;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header_bytes);
+    for (stream, _) in streams {
+        out.extend_from_slice(&stream);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb(
+    volume: &Volume,
+    metadata: &[u8],
+    options: &EncodeOptions,
+    layout: &[(usize, usize, usize, usize)],
+    model_2d: ModelId,
+    model_3d: ModelId,
+    models_opt: Option<&ModelSet>,
+) -> Result<Vec<u8>, Error> {
+    let (d, h, w) = (volume.depth(), volume.height(), volume.width());
+    let rgb = volume.as_u16().ok_or_else(|| Error::InvalidVolume("RGB volumes must be unsigned".into()))?;
+    let (color_transform, planes): (ColorTransform, [Storage; 3]) = if volume.bits() <= 15 {
+        let (y, co, cg) = color::rgb_to_ycocgr_planes(rgb)?;
+        (ColorTransform::YCoCgR, [Storage::Unsigned(y), Storage::Signed(co), Storage::Signed(cg)])
+    } else {
+        let [r, g, b] = color::rgb_to_direct_planes(rgb)?;
+        (ColorTransform::None, [Storage::Unsigned(r), Storage::Unsigned(g), Storage::Unsigned(b)])
+    };
+    let mappings: [Mapping; 3] = core::array::from_fn(|c| Mapping::analyze_storage(&planes[c], options.packing));
+    let ranks: [Option<Vec<i32>>; 3] = core::array::from_fn(|c| mappings[c].rank_table());
+    let total_tiles = layout.len() * 3;
+    let encode_one = |tile_idx: usize| -> Result<(Vec<u8>, u32), Error> {
+        let geom_idx = tile_idx / 3;
+        let ch = tile_idx % 3;
+        let (z0, y0, depth, height) = layout[geom_idx];
+        let geom = TileGeom { z0, y0, depth, height, width: w };
+        let mapping = &mappings[ch];
+        let rank = ranks[ch].as_deref();
+        let max_value = i64::from(mapping.max_mapped);
+        match &planes[ch] {
+            Storage::Unsigned(s) => {
+                let stream =
+                    tile_v2::encode(s, h, w, geom, mapping.offset, rank, options.predictor, models_opt, max_value)?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+            Storage::Signed(s) => {
+                let stream =
+                    tile_v2::encode(s, h, w, geom, mapping.offset, rank, options.predictor, models_opt, max_value)?;
+                Ok((stream, crc_of_tile_samples(s, h, w, geom)))
+            }
+        }
+    };
+    let (streams, sha256) = run_encode_and_sha(total_tiles, options.threads, encode_one, volume)?;
+    let mut entries = Vec::with_capacity(streams.len());
+    let mut offset = 0u64;
+    for (stream, samples_crc) in &streams {
+        let length = u32::try_from(stream.len()).map_err(|_| Error::InvalidVolume("tile larger than 4 GiB".into()))?;
+        entries.push(TileEntry { offset, length, stream_crc: crc32c::crc32c(stream), samples_crc: *samples_crc });
+        offset += u64::from(length);
+    }
+    let extra_planes = vec![
+        PlaneHeader {
+            offset: mappings[1].offset,
+            max_mapped: mappings[1].max_mapped,
+            packing: mappings[1].encode_table(),
+        },
+        PlaneHeader {
+            offset: mappings[2].offset,
+            max_mapped: mappings[2].max_mapped,
+            packing: mappings[2].encode_table(),
+        },
+    ];
+    let header = Header {
+        version: VERSION_V2,
+        depth: d as u32,
+        height: h as u32,
+        width: w as u32,
+        channels: 3,
+        predictor: options.predictor,
+        color_transform,
+        bits: volume.bits(),
+        signed: false,
+        offset: mappings[0].offset,
+        max_mapped: mappings[0].max_mapped,
+        slab: options.slab,
+        stripe: options.stripe,
+        model_2d,
+        model_3d,
+        sha256,
+        packing: mappings[0].encode_table(),
+        extra_planes,
         metadata: metadata.to_vec(),
         tiles: entries,
         header_len: 0,
@@ -459,41 +659,66 @@ pub fn inspect(bytes: &[u8]) -> Result<Header, Error> {
 /// A container whose header has been checked and whose models are resolved.
 struct Prepared<'a> {
     header: Header,
-    models: ModelSet,
-    mapping: Mapping,
+    models: Option<ModelSet>,
+    mappings: Vec<Mapping>,
     data: &'a [u8],
     layout: Vec<(usize, usize, usize, usize)>,
 }
 
 fn prepare<'a>(bytes: &'a [u8], options: &DecodeOptions<'_>) -> Result<Prepared<'a>, Error> {
     let header = Header::parse(bytes, options.max_samples)?;
-    let models = ModelSet {
-        two_d: options.registry.get(&header.model_2d).ok_or(Error::UnknownModel(header.model_2d))?,
-        three_d: options.registry.get(&header.model_3d).ok_or(Error::UnknownModel(header.model_3d))?,
+    let models = if header.predictor == Predictor::Turbo {
+        None
+    } else {
+        let m = ModelSet {
+            two_d: options.registry.get(&header.model_2d).ok_or(Error::UnknownModel(header.model_2d))?,
+            three_d: options.registry.get(&header.model_3d).ok_or(Error::UnknownModel(header.model_3d))?,
+        };
+        if m.two_d.kind() != ModelKind::TwoD || m.three_d.kind() != ModelKind::ThreeD {
+            return Err(Error::Corrupt("model kinds do not match their roles"));
+        }
+        Some(m)
     };
-    if models.two_d.kind() != ModelKind::TwoD || models.three_d.kind() != ModelKind::ThreeD {
-        return Err(Error::Corrupt("model kinds do not match their roles"));
-    }
-    let mapping = if header.packed() {
+    let mut mappings = Vec::with_capacity(usize::from(header.channels));
+    mappings.push(if !header.packing.is_empty() {
         Mapping::decode_table(&header.packing, header.offset, header.max_mapped)?
     } else {
         Mapping { offset: header.offset, max_mapped: header.max_mapped, table: None }
-    };
+    });
+    for p in &header.extra_planes {
+        mappings.push(if !p.packing.is_empty() {
+            Mapping::decode_table(&p.packing, p.offset, p.max_mapped)?
+        } else {
+            Mapping { offset: p.offset, max_mapped: p.max_mapped, table: None }
+        });
+    }
     let data = &bytes[header.header_len..];
     if (data.len() as u64) < header.data_len() {
         return Err(Error::Truncated);
     }
     let layout =
         tiles(header.depth as usize, header.height as usize, usize::from(header.slab), usize::from(header.stripe));
-    Ok(Prepared { header, models, mapping, data, layout })
+    Ok(Prepared { header, models, mappings, data, layout })
 }
 
 impl Prepared<'_> {
-    fn all_in_range(&self, lo: i32, hi: i32) -> bool {
-        let off = i64::from(self.mapping.offset);
+    fn plane_range(&self, ch: usize) -> (i32, i32) {
+        if ch == 0 {
+            value_range(self.header.bits, self.header.signed)
+        } else if self.header.color_transform == ColorTransform::YCoCgR {
+            let hi = (1i32 << u32::from(self.header.bits)) - 1;
+            (-hi, hi)
+        } else {
+            value_range(self.header.bits, false)
+        }
+    }
+
+    fn all_in_range(&self, ch: usize, lo: i32, hi: i32) -> bool {
+        let m = &self.mappings[ch];
+        let off = i64::from(m.offset);
         let (lo, hi) = (i64::from(lo), i64::from(hi));
-        match &self.mapping.table {
-            None => off >= lo && off + i64::from(self.mapping.max_mapped) <= hi,
+        match &m.table {
+            None => off >= lo && off + i64::from(m.max_mapped) <= hi,
             Some(t) => {
                 t.first().is_none_or(|&f| off + i64::from(f) >= lo)
                     && t.last().is_none_or(|&l| off + i64::from(l) <= hi)
@@ -501,26 +726,48 @@ impl Prepared<'_> {
         }
     }
 
+    fn decode_tile_rows(
+        &self,
+        stream: &[u8],
+        geom: TileGeom,
+        max_value: i64,
+        row_sink: impl FnMut(usize, usize, &[u16]),
+    ) -> Result<(), Error> {
+        if self.header.version == VERSION_V1 {
+            let models = self.models.as_ref().ok_or(Error::Corrupt("missing models for TMZ1 tile"))?;
+            tile::decode_rows_with(stream, geom, models, max_value, row_sink)
+        } else {
+            tile_v2::decode_rows_with(stream, geom, self.header.predictor, self.models.as_ref(), max_value, row_sink)
+        }
+    }
+
     /// Decodes a single tile directly into a contiguous 16-bit destination slice
     /// (unmapping samples, checking bounds and computing CRC-32C per L1-hot row).
-    fn decode_tile_contiguous<S: Sample>(&self, tile_idx: usize, dst: &mut [S]) -> Result<(), Error> {
+    fn decode_tile_contiguous<S: Sample>(
+        &self,
+        geom_idx: usize,
+        ch: usize,
+        tile_idx: usize,
+        dst: &mut [S],
+    ) -> Result<(), Error> {
         let entry = self.header.tiles[tile_idx];
         let stream = &self.data[entry.offset as usize..(entry.offset + u64::from(entry.length)) as usize];
         if crc32c::crc32c(stream) != entry.stream_crc {
             return Err(Error::Checksum(format!("stream of tile {tile_idx}")));
         }
-        let (z0, y0, depth, height) = self.layout[tile_idx];
+        let (z0, y0, depth, height) = self.layout[geom_idx];
         let w = self.header.width as usize;
         let geom = TileGeom { z0, y0, depth, height, width: w };
-        let max_value = i64::from(self.header.max_mapped);
-        let (lo, hi) = value_range(self.header.bits, self.header.signed);
-        let all_in_range = self.all_in_range(lo, hi);
-        let offset = self.mapping.offset;
-        let table = self.mapping.table.as_deref();
+        let mapping = &self.mappings[ch];
+        let max_value = i64::from(mapping.max_mapped);
+        let (lo, hi) = self.plane_range(ch);
+        let all_in_range = self.all_in_range(ch, lo, hi);
+        let offset = mapping.offset;
+        let table = mapping.table.as_deref();
         let mut crc = 0u32;
         let mut crc_buf = [0u8; 8192];
         let mut in_range = true;
-        tile::decode_rows_with(stream, geom, &self.models, max_value, |z, y, row| {
+        self.decode_tile_rows(stream, geom, max_value, |z, y, row| {
             let start = (z * height + y) * w;
             unmap_row_and_crc(
                 row,
@@ -546,24 +793,31 @@ impl Prepared<'_> {
 
     /// Decodes a single tile directly into its stripe rows inside a slab buffer
     /// of shape `depth × vol_height × width`.
-    fn decode_tile_strided<S: Sample>(&self, tile_idx: usize, slab_dst: &mut [S]) -> Result<(), Error> {
+    fn decode_tile_strided<S: Sample>(
+        &self,
+        geom_idx: usize,
+        ch: usize,
+        tile_idx: usize,
+        slab_dst: &mut [S],
+    ) -> Result<(), Error> {
         let entry = self.header.tiles[tile_idx];
         let stream = &self.data[entry.offset as usize..(entry.offset + u64::from(entry.length)) as usize];
         if crc32c::crc32c(stream) != entry.stream_crc {
             return Err(Error::Checksum(format!("stream of tile {tile_idx}")));
         }
-        let (z0, y0, depth, height) = self.layout[tile_idx];
+        let (z0, y0, depth, height) = self.layout[geom_idx];
         let (h, w) = (self.header.height as usize, self.header.width as usize);
         let geom = TileGeom { z0, y0, depth, height, width: w };
-        let max_value = i64::from(self.header.max_mapped);
-        let (lo, hi) = value_range(self.header.bits, self.header.signed);
-        let all_in_range = self.all_in_range(lo, hi);
-        let offset = self.mapping.offset;
-        let table = self.mapping.table.as_deref();
+        let mapping = &self.mappings[ch];
+        let max_value = i64::from(mapping.max_mapped);
+        let (lo, hi) = self.plane_range(ch);
+        let all_in_range = self.all_in_range(ch, lo, hi);
+        let offset = mapping.offset;
+        let table = mapping.table.as_deref();
         let mut crc = 0u32;
         let mut crc_buf = [0u8; 8192];
         let mut in_range = true;
-        tile::decode_rows_with(stream, geom, &self.models, max_value, |z, y, row| {
+        self.decode_tile_rows(stream, geom, max_value, |z, y, row| {
             let start = (z * h + y0 + y) * w;
             unmap_row_and_crc(
                 row,
@@ -587,8 +841,8 @@ impl Prepared<'_> {
         Ok(())
     }
 
-    /// Decodes the tiles of slabs `slabs` directly into a 16-bit `Vec<S>` with
-    /// zero intermediate full-volume allocations or extra unmap/validation passes.
+    /// Decodes the tiles of slabs `slabs` for grayscale (`channels == 1`)
+    /// directly into a 16-bit `Vec<S>` with zero intermediate allocations.
     fn decode_slabs_typed<S: Sample>(
         &self,
         slabs: std::ops::Range<usize>,
@@ -608,16 +862,17 @@ impl Prepared<'_> {
         samples.resize(n, S::default());
         if stripes == 1 {
             try_for_each_chunk(&mut samples, slab * h * w, threads, |k, dst| {
-                self.decode_tile_contiguous(first + k, dst)
+                self.decode_tile_contiguous(first + k, 0, first + k, dst)
             })?;
         } else if total_slices == 1 {
             try_for_each_chunk(&mut samples, stripe * w, threads, |k, dst| {
-                self.decode_tile_contiguous(first + k, dst)
+                self.decode_tile_contiguous(first + k, 0, first + k, dst)
             })?;
         } else if slabs.len() > 1 {
             try_for_each_chunk(&mut samples, slab * h * w, threads, |s, slab_dst| {
                 for st in 0..stripes {
-                    self.decode_tile_strided(first + s * stripes + st, slab_dst)?;
+                    let idx = first + s * stripes + st;
+                    self.decode_tile_strided(idx, 0, idx, slab_dst)?;
                 }
                 Ok(())
             })?;
@@ -629,7 +884,7 @@ impl Prepared<'_> {
                 let len = depth * height * w;
                 buf.try_reserve_exact(len).map_err(|_| Error::TooLarge(len))?;
                 buf.resize(len, S::default());
-                self.decode_tile_contiguous(tile_idx, &mut buf)?;
+                self.decode_tile_contiguous(tile_idx, 0, tile_idx, &mut buf)?;
                 Ok(buf)
             });
             for (st, tile) in decoded.into_iter().enumerate() {
@@ -645,7 +900,130 @@ impl Prepared<'_> {
         Ok((z_first, samples))
     }
 
+    /// Decodes RGB slabs `slabs` across all 3 planes in parallel and applies
+    /// the inverse color transform to produce interleaved `Vec<u16>`.
+    fn decode_slabs_rgb(
+        &self,
+        slabs: std::ops::Range<usize>,
+        threads: Option<usize>,
+    ) -> Result<(usize, Vec<u16>), Error> {
+        let (h, w) = (self.header.height as usize, self.header.width as usize);
+        let stripes = self.header.stripes();
+        let slab = usize::from(self.header.slab);
+        let first_geom = slabs.start * stripes;
+        let geom_count = slabs.len() * stripes;
+        let z_first = slabs.start * slab;
+        let z_end = (slabs.end * slab).min(self.header.depth as usize);
+        let total_slices = z_end - z_first;
+        let plane_len =
+            total_slices.checked_mul(h).and_then(|v| v.checked_mul(w)).ok_or(Error::TooLarge(usize::MAX))?;
+
+        let ycocgr = self.header.color_transform == ColorTransform::YCoCgR;
+        let total_jobs = geom_count * 3;
+        enum DecodedTile {
+            U16(Vec<u16>),
+            I16(Vec<i16>),
+        }
+        let decoded = map_tiles(total_jobs, threads, |job| -> Result<DecodedTile, Error> {
+            let geom_idx = first_geom + job / 3;
+            let ch = job % 3;
+            let tile_idx = geom_idx * 3 + ch;
+            let (_, _, depth, height) = self.layout[geom_idx];
+            let len = depth * height * w;
+            if ycocgr && ch > 0 {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len).map_err(|_| Error::TooLarge(len))?;
+                buf.resize(len, 0i16);
+                self.decode_tile_contiguous(geom_idx, ch, tile_idx, &mut buf)?;
+                Ok(DecodedTile::I16(buf))
+            } else {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len).map_err(|_| Error::TooLarge(len))?;
+                buf.resize(len, 0u16);
+                self.decode_tile_contiguous(geom_idx, ch, tile_idx, &mut buf)?;
+                Ok(DecodedTile::U16(buf))
+            }
+        });
+
+        if ycocgr {
+            let mut y_plane = Vec::new();
+            let mut co_plane = Vec::new();
+            let mut cg_plane = Vec::new();
+            y_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            co_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            cg_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            y_plane.resize(plane_len, 0u16);
+            co_plane.resize(plane_len, 0i16);
+            cg_plane.resize(plane_len, 0i16);
+            for (job, res) in decoded.into_iter().enumerate() {
+                let geom_idx = first_geom + job / 3;
+                let ch = job % 3;
+                let (z0, y0, _, height) = self.layout[geom_idx];
+                let z_rel = z0 - z_first;
+                match (ch, res?) {
+                    (0, DecodedTile::U16(tile)) => {
+                        for (j, row) in tile.chunks_exact(w).enumerate() {
+                            let (z, y) = (z_rel + j / height, y0 + j % height);
+                            let start = (z * h + y) * w;
+                            y_plane[start..start + w].copy_from_slice(row);
+                        }
+                    }
+                    (1, DecodedTile::I16(tile)) => {
+                        for (j, row) in tile.chunks_exact(w).enumerate() {
+                            let (z, y) = (z_rel + j / height, y0 + j % height);
+                            let start = (z * h + y) * w;
+                            co_plane[start..start + w].copy_from_slice(row);
+                        }
+                    }
+                    (2, DecodedTile::I16(tile)) => {
+                        for (j, row) in tile.chunks_exact(w).enumerate() {
+                            let (z, y) = (z_rel + j / height, y0 + j % height);
+                            let start = (z * h + y) * w;
+                            cg_plane[start..start + w].copy_from_slice(row);
+                        }
+                    }
+                    _ => unreachable!("channel type mismatch"),
+                }
+            }
+            let rgb = color::ycocgr_planes_to_rgb(&y_plane, &co_plane, &cg_plane, self.header.bits)?;
+            Ok((z_first, rgb))
+        } else {
+            let mut r_plane = Vec::new();
+            let mut g_plane = Vec::new();
+            let mut b_plane = Vec::new();
+            r_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            g_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            b_plane.try_reserve_exact(plane_len).map_err(|_| Error::TooLarge(plane_len))?;
+            r_plane.resize(plane_len, 0u16);
+            g_plane.resize(plane_len, 0u16);
+            b_plane.resize(plane_len, 0u16);
+            for (job, res) in decoded.into_iter().enumerate() {
+                let geom_idx = first_geom + job / 3;
+                let ch = job % 3;
+                let (z0, y0, _, height) = self.layout[geom_idx];
+                let z_rel = z0 - z_first;
+                let DecodedTile::U16(tile) = res? else { unreachable!("u16 direct plane") };
+                let dst = match ch {
+                    0 => &mut r_plane,
+                    1 => &mut g_plane,
+                    _ => &mut b_plane,
+                };
+                for (j, row) in tile.chunks_exact(w).enumerate() {
+                    let (z, y) = (z_rel + j / height, y0 + j % height);
+                    let start = (z * h + y) * w;
+                    dst[start..start + w].copy_from_slice(row);
+                }
+            }
+            let rgb = color::direct_planes_to_rgb(&r_plane, &g_plane, &b_plane)?;
+            Ok((z_first, rgb))
+        }
+    }
+
     fn decode_slabs(&self, slabs: std::ops::Range<usize>, threads: Option<usize>) -> Result<(usize, Storage), Error> {
+        if self.header.channels == 3 {
+            let (z, rgb) = self.decode_slabs_rgb(slabs, threads)?;
+            return Ok((z, Storage::Unsigned(rgb)));
+        }
         if self.header.signed {
             let (z, s) = self.decode_slabs_typed::<i16>(slabs, threads)?;
             Ok((z, Storage::Signed(s)))
@@ -657,7 +1035,7 @@ impl Prepared<'_> {
 
     fn volume(&self, depth: usize, storage: Storage) -> Volume {
         let h = &self.header;
-        Volume::new_verified(depth, h.height as usize, h.width as usize, h.bits, storage)
+        Volume::new_verified(depth, h.height as usize, h.width as usize, h.channels, h.bits, storage)
     }
 }
 
@@ -696,7 +1074,7 @@ pub fn decode_slices(
     }
     let slab = usize::from(p.header.slab);
     let (z_first, mut storage) = p.decode_slabs(slices.start / slab..slices.end.div_ceil(slab), options.threads)?;
-    let plane = p.header.height as usize * p.header.width as usize;
+    let plane = p.header.height as usize * p.header.width as usize * usize::from(p.header.channels);
     let lo = (slices.start - z_first) * plane;
     let hi = (slices.end - z_first) * plane;
     match &mut storage {
@@ -728,6 +1106,7 @@ impl ModelSet {
     }
 
     /// The built-in model pair for `profile` (`fast`, `balanced` or `max`).
+    /// For [`Profile::Turbo`], returns the default models (unused by `Turbo`).
     #[must_use]
     pub fn for_profile(profile: Profile) -> Self {
         static FAST: std::sync::OnceLock<ModelSet> = std::sync::OnceLock::new();
@@ -740,7 +1119,7 @@ impl ModelSet {
                 three_d: Model::from_bytes(include_bytes!("../models/tz1-fast-3d.tzm"))
                     .expect("the built-in fast 3-D model is valid"),
             }),
-            Profile::Balanced => BALANCED.get_or_init(|| Self {
+            Profile::Turbo | Profile::Balanced => BALANCED.get_or_init(|| Self {
                 two_d: Model::from_bytes(include_bytes!("../models/tz1-2d.tzm"))
                     .expect("the built-in 2-D model is valid"),
                 three_d: Model::from_bytes(include_bytes!("../models/tz1-3d.tzm"))

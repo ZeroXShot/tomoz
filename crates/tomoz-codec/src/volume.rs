@@ -68,7 +68,8 @@ impl Storage {
     }
 }
 
-/// A stack of equally sized grayscale slices with 1- to 16-bit integer samples.
+/// A stack of equally sized grayscale (`channels == 1`) or interleaved RGB
+/// (`channels == 3`) slices with 1- to 16-bit integer samples.
 ///
 /// Samples are stored compactly in 16 bits (`u16` when unsigned, `i16` when
 /// signed), matching the native precision of medical image volumes and the
@@ -78,20 +79,29 @@ pub struct Volume {
     depth: usize,
     height: usize,
     width: usize,
+    channels: u8,
     bits: u8,
     storage: Storage,
 }
 
-fn validate_dims(depth: usize, height: usize, width: usize, bits: u8, len: usize) -> Result<(), Error> {
+fn validate_dims(depth: usize, height: usize, width: usize, channels: u8, bits: u8, len: usize) -> Result<(), Error> {
     if depth == 0 || height == 0 || width == 0 {
         return Err(Error::InvalidVolume("empty dimension".into()));
+    }
+    if channels != 1 && channels != 3 {
+        return Err(Error::InvalidVolume(format!("{channels} channels; 1 (grayscale) or 3 (RGB) are supported")));
     }
     if bits == 0 || bits > MAX_BITS {
         return Err(Error::InvalidVolume(format!("{bits} bits per sample; 1 to {MAX_BITS} are supported")));
     }
-    let n = depth.checked_mul(height).and_then(|v| v.checked_mul(width));
+    let n =
+        depth.checked_mul(height).and_then(|v| v.checked_mul(width)).and_then(|v| v.checked_mul(usize::from(channels)));
     if n != Some(len) {
-        return Err(Error::InvalidVolume(format!("{len} samples for {depth}×{height}×{width}")));
+        return Err(Error::InvalidVolume(if channels == 1 {
+            format!("{len} samples for {depth}×{height}×{width}")
+        } else {
+            format!("{len} samples for {depth}×{height}×{width}×{channels}")
+        }));
     }
     Ok(())
 }
@@ -129,7 +139,7 @@ impl Volume {
         signed: bool,
         samples: Vec<i32>,
     ) -> Result<Self, Error> {
-        validate_dims(depth, height, width, bits, samples.len())?;
+        validate_dims(depth, height, width, 1, bits, samples.len())?;
         let (lo, hi) = value_range(bits, signed);
         let storage = if signed {
             let mut out = Vec::new();
@@ -152,7 +162,45 @@ impl Volume {
             }
             Storage::Unsigned(out)
         };
-        Ok(Self { depth, height, width, bits, storage })
+        Ok(Self { depth, height, width, channels: 1, bits, storage })
+    }
+
+    /// An interleaved unsigned RGB volume (`depth × height × width × 3`
+    /// samples in `R, G, B` pixel order). Values must lie in `0..=2^bits - 1`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Volume::new`].
+    pub fn new_rgb(depth: usize, height: usize, width: usize, bits: u8, samples: Vec<i32>) -> Result<Self, Error> {
+        validate_dims(depth, height, width, 3, bits, samples.len())?;
+        let (lo, hi) = value_range(bits, false);
+        let mut out = Vec::new();
+        out.try_reserve_exact(samples.len()).map_err(|_| Error::TooLarge(samples.len()))?;
+        for v in samples {
+            if v < lo || v > hi {
+                return Err(Error::InvalidVolume(format!("value {v} outside [{lo}, {hi}]")));
+            }
+            out.push(v as u16);
+        }
+        Ok(Self { depth, height, width, channels: 3, bits, storage: Storage::Unsigned(out) })
+    }
+
+    /// An interleaved unsigned RGB volume taking ownership of 16-bit samples
+    /// (`depth × height × width × 3` values in `R, G, B` order, zero-copy).
+    ///
+    /// # Errors
+    ///
+    /// As [`Volume::new`].
+    pub fn from_u16_rgb(depth: usize, height: usize, width: usize, bits: u8, samples: Vec<u16>) -> Result<Self, Error> {
+        validate_dims(depth, height, width, 3, bits, samples.len())?;
+        if bits < MAX_BITS {
+            let (_, hi) = value_range(bits, false);
+            let hi_u16 = hi as u16;
+            if let Some(&v) = samples.iter().find(|&&v| v > hi_u16) {
+                return Err(Error::InvalidVolume(format!("value {v} outside [0, {hi}]")));
+            }
+        }
+        Ok(Self { depth, height, width, channels: 3, bits, storage: Storage::Unsigned(samples) })
     }
 
     /// A volume taking ownership of unsigned 16-bit samples with `bits`
@@ -162,7 +210,7 @@ impl Volume {
     ///
     /// As [`Volume::new`].
     pub fn from_u16_vec(depth: usize, height: usize, width: usize, bits: u8, samples: Vec<u16>) -> Result<Self, Error> {
-        validate_dims(depth, height, width, bits, samples.len())?;
+        validate_dims(depth, height, width, 1, bits, samples.len())?;
         if bits < MAX_BITS {
             let (_, hi) = value_range(bits, false);
             let hi_u16 = hi as u16;
@@ -170,7 +218,7 @@ impl Volume {
                 return Err(Error::InvalidVolume(format!("value {v} outside [0, {hi}]")));
             }
         }
-        Ok(Self { depth, height, width, bits, storage: Storage::Unsigned(samples) })
+        Ok(Self { depth, height, width, channels: 1, bits, storage: Storage::Unsigned(samples) })
     }
 
     /// A volume taking ownership of signed 16-bit samples with `bits`
@@ -180,7 +228,7 @@ impl Volume {
     ///
     /// As [`Volume::new`].
     pub fn from_i16_vec(depth: usize, height: usize, width: usize, bits: u8, samples: Vec<i16>) -> Result<Self, Error> {
-        validate_dims(depth, height, width, bits, samples.len())?;
+        validate_dims(depth, height, width, 1, bits, samples.len())?;
         if bits < MAX_BITS {
             let (lo, hi) = value_range(bits, true);
             let (lo_i16, hi_i16) = (lo as i16, hi as i16);
@@ -188,7 +236,7 @@ impl Volume {
                 return Err(Error::InvalidVolume(format!("value {v} outside [{lo}, {hi}]")));
             }
         }
-        Ok(Self { depth, height, width, bits, storage: Storage::Signed(samples) })
+        Ok(Self { depth, height, width, channels: 1, bits, storage: Storage::Signed(samples) })
     }
 
     /// A volume of unsigned 16-bit samples with `bits` significant bits.
@@ -211,10 +259,18 @@ impl Volume {
 
     /// Constructs a volume whose dimensions, bit depth and sample bounds have
     /// already been verified by the decoder.
-    pub(crate) fn new_verified(depth: usize, height: usize, width: usize, bits: u8, storage: Storage) -> Self {
+    pub(crate) fn new_verified(
+        depth: usize,
+        height: usize,
+        width: usize,
+        channels: u8,
+        bits: u8,
+        storage: Storage,
+    ) -> Self {
         debug_assert!(depth > 0 && height > 0 && width > 0);
+        debug_assert!(channels == 1 || channels == 3);
         debug_assert!(bits > 0 && bits <= MAX_BITS);
-        debug_assert_eq!(depth * height * width, storage.len());
+        debug_assert_eq!(depth * height * width * usize::from(channels), storage.len());
         debug_assert!({
             let signed = matches!(storage, Storage::Signed(_));
             let (lo, hi) = value_range(bits, signed);
@@ -223,7 +279,7 @@ impl Volume {
                 Storage::Signed(s) => s.iter().all(|&v| i32::from(v) >= lo && i32::from(v) <= hi),
             }
         });
-        Self { depth, height, width, bits, storage }
+        Self { depth, height, width, channels, bits, storage }
     }
 
     pub(crate) fn storage(&self) -> &Storage {
@@ -246,6 +302,18 @@ impl Volume {
     #[must_use]
     pub fn width(&self) -> usize {
         self.width
+    }
+
+    /// Samples per voxel (`1` for grayscale, `3` for interleaved RGB).
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        usize::from(self.channels)
+    }
+
+    /// Whether this volume holds 3-channel interleaved RGB samples.
+    #[must_use]
+    pub fn is_rgb(&self) -> bool {
+        self.channels == 3
     }
 
     /// Bits per sample.
@@ -336,14 +404,14 @@ impl Volume {
         if slices.start >= slices.end || slices.end > self.depth {
             return Err(Error::InvalidVolume(format!("slices {slices:?} outside 0..{}", self.depth)));
         }
-        let plane = self.height * self.width;
+        let plane = self.height * self.width * usize::from(self.channels);
         let lo = slices.start * plane;
         let hi = slices.end * plane;
         let storage = match &self.storage {
             Storage::Unsigned(v) => Storage::Unsigned(v[lo..hi].to_vec()),
             Storage::Signed(v) => Storage::Signed(v[lo..hi].to_vec()),
         };
-        Ok(Self::new_verified(slices.len(), self.height, self.width, self.bits, storage))
+        Ok(Self::new_verified(slices.len(), self.height, self.width, self.channels, self.bits, storage))
     }
 
     /// Size of the samples in their natural 16-bit representation.

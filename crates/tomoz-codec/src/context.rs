@@ -88,6 +88,19 @@ impl Plane {
         &mut self.data[i..i + self.width]
     }
 
+    /// Borrows the north row `y - 1` (at `dx = 0` and `dx = -1`) immutably and
+    /// row `y` mutably at the same time, with zero copies.
+    #[inline]
+    pub(crate) fn split_north_and_row_mut(&mut self, y: usize) -> (&[u16], &[u16], &mut [u16]) {
+        let cur_row_start = (y + PAD) * self.stride;
+        let (above, rest) = self.data.split_at_mut(cur_row_start);
+        let prev_row_start = (y + PAD - 1) * self.stride;
+        let n = &above[prev_row_start + PAD..prev_row_start + PAD + self.width];
+        let nw = &above[prev_row_start + PAD - 1..prev_row_start + PAD - 1 + self.width];
+        let cur = &mut rest[PAD..PAD + self.width];
+        (n, nw, cur)
+    }
+
     /// Prepares causal padding for coding a new slice.
     pub(crate) fn begin(&mut self, t0: i32) {
         let top = PAD * self.stride;

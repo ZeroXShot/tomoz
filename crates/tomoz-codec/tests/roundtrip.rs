@@ -4,7 +4,8 @@
 
 use proptest::prelude::*;
 use tomoz_codec::{
-    DecodeOptions, EncodeOptions, Error, ModelSet, Profile, Volume, decode, decode_slices, encode, inspect, value_range,
+    ColorTransform, DecodeOptions, EncodeOptions, Error, FormatVersion, ModelSet, Predictor, Profile, Volume, decode,
+    decode_slices, encode, inspect, value_range,
 };
 
 fn models() -> &'static ModelSet {
@@ -213,5 +214,117 @@ proptest! {
         let mut b = vec![0x89, b'T', b'M', b'Z', 1, 0];
         b.extend_from_slice(&bytes);
         let _ = decode(&b, &DecodeOptions::with_registry(models()));
+        b[4] = 2;
+        let _ = decode(&b, &DecodeOptions::with_registry(models()));
+    }
+}
+
+#[test]
+fn tmz2_turbo_and_neural_roundtrip_and_random_access() {
+    let registry = ModelSet::builtin_registry();
+    let empty: Vec<tomoz_codec::Model> = Vec::new();
+    // Cover narrow (< 16, 1-lane) and wide (>= 16, 4-lane, non-multiple of 4) volumes.
+    for (d, h, w, bits, signed) in
+        [(5, 19, 11, 12, true), (6, 33, 67, 12, true), (4, 24, 64, 16, false), (1, 32, 48, 8, false)]
+    {
+        let v = structured(d, h, w, bits, signed, (d * 100 + w) as u64);
+        // Turbo (no neural models needed for decode).
+        let turbo_opts = EncodeOptions { slab: 2, stripe: 17, ..EncodeOptions::with_profile(Profile::Turbo) };
+        let turbo_bytes = encode(&v, &turbo_opts).unwrap();
+        let h_t = inspect(&turbo_bytes).unwrap();
+        assert_eq!(h_t.version, 2);
+        assert_eq!(h_t.predictor, Predictor::Turbo);
+        assert_eq!(h_t.channels, 1);
+        assert_eq!(decode(&turbo_bytes, &DecodeOptions::with_registry(&empty)).unwrap(), v);
+        // Thread invariance.
+        let t1 = encode(&v, &EncodeOptions { threads: Some(1), ..turbo_opts.clone() }).unwrap();
+        let t4 = encode(&v, &EncodeOptions { threads: Some(4), ..turbo_opts }).unwrap();
+        assert_eq!(t1, t4);
+        if d > 2 {
+            let part = decode_slices(&turbo_bytes, &DecodeOptions::with_registry(&empty), 1..d - 1).unwrap();
+            assert_eq!(part, v.slice_range(1..d - 1).unwrap());
+        }
+        // TMZ2 Neural (`fast` profile).
+        let nn_opts = EncodeOptions {
+            slab: 2,
+            stripe: 17,
+            version: FormatVersion::V2,
+            ..EncodeOptions::with_profile(Profile::Fast)
+        };
+        let nn_bytes = encode(&v, &nn_opts).unwrap();
+        let h_n = inspect(&nn_bytes).unwrap();
+        assert_eq!(h_n.version, 2);
+        assert_eq!(h_n.predictor, Predictor::Neural);
+        assert_eq!(decode(&nn_bytes, &DecodeOptions::with_registry(&registry)).unwrap(), v);
+        if d > 2 {
+            let part = decode_slices(&nn_bytes, &DecodeOptions::with_registry(&registry), 1..d - 1).unwrap();
+            assert_eq!(part, v.slice_range(1..d - 1).unwrap());
+        }
+    }
+}
+
+#[test]
+fn tmz2_rgb_ycocgr_and_16bit_roundtrip() {
+    let registry = ModelSet::builtin_registry();
+    let empty: Vec<tomoz_codec::Model> = Vec::new();
+    for (bits, expect_ct) in [
+        (8u8, ColorTransform::YCoCgR),
+        (12, ColorTransform::YCoCgR),
+        (15, ColorTransform::YCoCgR),
+        (16, ColorTransform::None),
+    ] {
+        let (d, h, w) = (5, 29, 53);
+        let max_v = (1u32 << bits) - 1;
+        let mut samples = Vec::with_capacity(d * h * w * 3);
+        let mut x = 0x5EED_1234u64 ^ u64::from(bits);
+        for z in 0..d {
+            for y in 0..h {
+                for xx in 0..w {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let base = ((z * 17 + y * 9 + xx * 5) as u32) % (max_v / 2 + 1);
+                    let r = (base + (x as u32 & 7)).min(max_v) as u16;
+                    let g = (base + ((x >> 8) as u32 & 7)).min(max_v) as u16;
+                    let b = (base + ((x >> 16) as u32 & 7)).min(max_v) as u16;
+                    samples.extend_from_slice(&[r, g, b]);
+                }
+            }
+        }
+        let v = Volume::from_u16_rgb(d, h, w, bits, samples).unwrap();
+        assert!(v.is_rgb());
+        assert_eq!(v.channels(), 3);
+
+        // Turbo RGB
+        let turbo_opts = EncodeOptions { slab: 2, stripe: 16, ..EncodeOptions::with_profile(Profile::Turbo) };
+        let tb = encode(&v, &turbo_opts).unwrap();
+        let ht = inspect(&tb).unwrap();
+        assert_eq!((ht.version, ht.channels, ht.predictor, ht.color_transform), (2, 3, Predictor::Turbo, expect_ct));
+        assert_eq!(decode(&tb, &DecodeOptions::with_registry(&empty)).unwrap(), v);
+        let part = decode_slices(&tb, &DecodeOptions::with_registry(&empty), 1..4).unwrap();
+        assert_eq!(part, v.slice_range(1..4).unwrap());
+
+        // Neural RGB (`fast`)
+        let nn_opts = EncodeOptions { slab: 2, stripe: 16, ..EncodeOptions::with_profile(Profile::Fast) };
+        let nb = encode(&v, &nn_opts).unwrap();
+        let hn = inspect(&nb).unwrap();
+        assert_eq!((hn.version, hn.channels, hn.predictor, hn.color_transform), (2, 3, Predictor::Neural, expect_ct));
+        assert_eq!(decode(&nb, &DecodeOptions::with_registry(&registry)).unwrap(), v);
+        let part_n = decode_slices(&nb, &DecodeOptions::with_registry(&registry), 2..5).unwrap();
+        assert_eq!(part_n, v.slice_range(2..5).unwrap());
+    }
+}
+
+#[test]
+fn tmz2_corruption_is_detected() {
+    let v = structured(3, 24, 32, 12, true, 42);
+    let empty: Vec<tomoz_codec::Model> = Vec::new();
+    let bytes =
+        encode(&v, &EncodeOptions { slab: 2, stripe: 16, ..EncodeOptions::with_profile(Profile::Turbo) }).unwrap();
+    let opts = DecodeOptions::with_registry(&empty);
+    for i in (0..bytes.len()).step_by(11) {
+        let mut b = bytes.clone();
+        b[i] ^= 0x3C;
+        assert!(decode(&b, &opts).is_err(), "TMZ2 corruption at {i} not detected");
     }
 }

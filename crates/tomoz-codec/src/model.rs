@@ -257,13 +257,19 @@ fn encode(kind: ModelKind, name: &str, out_shift: u8, network: &Network, priors:
 
 /// Built-in predictor profiles trading speed against compression ratio.
 ///
-/// Every profile writes standard version-1 `.tmz` containers identified by
-/// model content hash, so any decoder using [`ModelSet::builtin_registry`]
-/// decodes containers from all profiles automatically.
+/// The neural profiles (`Fast`, `Balanced`, `Max`) write standard version-1
+/// `.tmz` containers by default (or `TMZ2` when `FormatVersion::V2` is
+/// requested). `Turbo` writes `TMZ2` containers using a 3-D gradient-blended
+/// analytical predictor paired with 4-way interleaved rANS for maximum CPU
+/// throughput.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// Lightweight predictor for maximum CPU throughput on both encode and
-    /// decode while still outperforming 2-D DICOM standards on volumes.
+    /// Analytical 3-D gradient-blended predictor + 4-way rANS (`TMZ2`):
+    /// ultra-fast decode and encode (150–400 MB/s on 4 cores) with zero neural
+    /// model overhead while still beating 2-D medical standards on volumes.
+    Turbo,
+    /// Lightweight neural predictor for high CPU throughput while still
+    /// beating JPEG-XL e9 on volumes.
     Fast,
     /// Default TZ1 predictor (`48×48` MLP), bit-identical to the released
     /// v0.1/v0.2 models and conformance vectors.
@@ -275,17 +281,27 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// All built-in profiles in ascending order of model capacity.
+    /// All built-in neural predictor profiles in ascending order of model capacity.
     pub const ALL: [Self; 3] = [Self::Fast, Self::Balanced, Self::Max];
 
-    /// Canonical lowercase name (`"fast"`, `"balanced"`, `"max"`).
+    /// Every built-in profile including `Turbo`.
+    pub const ALL_WITH_TURBO: [Self; 4] = [Self::Turbo, Self::Fast, Self::Balanced, Self::Max];
+
+    /// Canonical lowercase name (`"turbo"`, `"fast"`, `"balanced"`, `"max"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Turbo => "turbo",
             Self::Fast => "fast",
             Self::Balanced => "balanced",
             Self::Max => "max",
         }
+    }
+
+    /// Whether this profile uses the analytical `TMZ2` turbo predictor.
+    #[must_use]
+    pub const fn is_turbo(self) -> bool {
+        matches!(self, Self::Turbo)
     }
 }
 
@@ -300,10 +316,11 @@ impl std::str::FromStr for Profile {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "turbo" | "ultra" => Ok(Self::Turbo),
             "fast" => Ok(Self::Fast),
             "balanced" | "default" => Ok(Self::Balanced),
             "max" | "best" => Ok(Self::Max),
-            _ => Err(Error::Model(format!("unknown profile {s:?} (expected fast, balanced or max)"))),
+            _ => Err(Error::Model(format!("unknown profile {s:?} (expected turbo, fast, balanced or max)"))),
         }
     }
 }

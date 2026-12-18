@@ -22,11 +22,15 @@
 
 extern crate alloc;
 
+mod bits;
 mod model;
 mod range;
+mod rans;
 
+pub use bits::{BitReader, BitWriter};
 pub use model::{BitModel, Cdf, MAX_SYMBOLS};
 pub use range::{Decoder, Encoder, Error};
+pub use rans::{RANS_L, RANS_PROB_BITS, RANS_PROB_MASK, RANS_PROB_SCALE, RansDecoder, RansEncoder, RansTable};
 
 /// Number of bits of probability precision.
 pub const PROB_BITS: u32 = 15;
