@@ -3,11 +3,19 @@ export class TomozError extends Error {}
 
 /** The header of a container, as returned by {@link Tomoz.info}. */
 export interface Info {
+  /** Container format version (`1` = TMZ1, `2` = TMZ2). */
+  version: 1 | 2;
   depth: number;
   height: number;
   width: number;
   bits: number;
   signed: boolean;
+  /** Channels per voxel (`1` grayscale, `3` lossless RGB). */
+  channels: 1 | 3;
+  /** Pixel predictor (`"neural"` or `"turbo"`). */
+  predictor: "neural" | "turbo";
+  /** Reversible colour transform (`"none"` or `"ycocgr"`). */
+  colorTransform: "none" | "ycocgr";
   /** Slices per tile. */
   slab: number;
   /** Rows per tile. */
@@ -15,6 +23,8 @@ export interface Info {
   tiles: number;
   /** Whether the samples are coded through a histogram of the values used. */
   packed: boolean;
+  /** Length in bytes of opaque container metadata (e.g. NIfTI-1 header). */
+  metadataBytes: number;
   /** SHA-256 of the samples as 16-bit little-endian integers (hex). */
   sha256: string;
   /** Identifiers of the models the container was coded with. */
@@ -30,11 +40,36 @@ export interface Volume {
   /** Significant bits per sample (1 to 16). */
   bits: number;
   signed: boolean;
+  /** Channels per voxel (`1` grayscale, `3` RGB pixel-interleaved). */
+  channels: 1 | 3;
+  data: Int16Array | Uint16Array;
+}
+
+/** Parsed native DICOM Part 10 instance returned by {@link Tomoz.parseDicom}. */
+export interface ParsedDicom {
+  rows: number;
+  columns: number;
+  frames: number;
+  bitsStored: number;
+  bitsAllocated: number;
+  signed: boolean;
+  samplesPerPixel: 1 | 3;
+  planarConfiguration: 0 | 1;
+  photometric: string | null;
+  modality: string | null;
+  seriesUid: string | null;
+  instanceNumber: number | null;
+  slicePosition: number | null;
+  rescaleSlope: number | null;
+  rescaleIntercept: number | null;
+  pixelSpacing: [number, number] | null;
+  sliceThickness: number | null;
+  transferSyntax: string | null;
   data: Int16Array | Uint16Array;
 }
 
 /** Built-in predictor profile trading speed against compression ratio. */
-export type Profile = "fast" | "balanced" | "max";
+export type Profile = "turbo" | "fast" | "balanced" | "max";
 
 export interface EncodeOptions {
   /** Slices per tile (default 32). */
@@ -45,6 +80,10 @@ export interface EncodeOptions {
   packing?: boolean;
   /** Built-in predictor profile (default `"balanced"`). */
   profile?: Profile;
+  /** Container format version (`1` = TMZ1, `2` = TMZ2). Defaults to `2` for `"turbo"` or RGB and `1` otherwise. */
+  version?: 1 | 2;
+  /** Optional opaque metadata bytes (e.g. `b"nifti1\0\0"` header envelope). */
+  metadata?: BufferSource;
 }
 
 export interface DecodeOptions {
@@ -58,9 +97,14 @@ export class Tomoz {
   info(container: BufferSource): Info;
   decode(container: BufferSource, options?: DecodeOptions): Volume;
   encode(
-    volume: Omit<Volume, "data" | "signed"> & { signed?: boolean; data: ArrayLike<number> },
+    volume: Omit<Volume, "data" | "signed" | "channels"> & {
+      signed?: boolean;
+      channels?: 1 | 3;
+      data: ArrayLike<number>;
+    },
     options?: EncodeOptions,
   ): Uint8Array;
+  parseDicom(dicomBytes: BufferSource): ParsedDicom;
 }
 
 /**

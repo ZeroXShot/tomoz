@@ -3,64 +3,20 @@
 // does not decode again.
 
 import { load } from "../tomoz.mjs";
+import { detectKind, parseNifti, parseNpy, stackDicomFiles } from "./formats.mjs";
 
 const tomozReady = load();
 const SLAB_CACHE = 6;
 
 let container = null; // Uint8Array
 let info = null;
+let lastSource = null; // { volume, label, metadata, details, tileOptions }
 const slabs = new Map(); // slab index -> Int16Array | Uint16Array (insertion order = LRU order)
 
 const now = () => performance.now();
 
 function hex(buffer) {
   return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function bitsFor(min, max, signed) {
-  let bits = 1;
-  if (signed) {
-    while (bits < 16 && (min < -(2 ** (bits - 1)) || max > 2 ** (bits - 1) - 1)) bits++;
-  } else {
-    while (bits < 16 && max > 2 ** bits - 1) bits++;
-  }
-  return bits;
-}
-
-// A NumPy .npy file of 8- or 16-bit integers, C order, 2-D or 3-D.
-function parseNpy(bytes) {
-  const magic = [0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59];
-  if (!magic.every((b, i) => bytes[i] === b)) throw new Error("not a .npy file");
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const major = bytes[6];
-  const headerLen = major === 1 ? view.getUint16(8, true) : view.getUint32(8, true);
-  const start = major === 1 ? 10 : 12;
-  const header = new TextDecoder().decode(bytes.subarray(start, start + headerLen));
-  const descr = /'descr':\s*'([^']+)'/.exec(header)?.[1];
-  const fortran = /'fortran_order':\s*(True|False)/.exec(header)?.[1];
-  const shape = /'shape':\s*\(([^)]*)\)/.exec(header)?.[1]?.split(",").map((s) => s.trim()).filter(Boolean).map(Number);
-  if (!descr || !fortran || !shape) throw new Error("malformed .npy header");
-  if (fortran === "True") throw new Error("Fortran-ordered arrays are not supported");
-  if (shape.length !== 2 && shape.length !== 3) throw new Error(`expected a 2-D or 3-D array, got ${shape.length}-D`);
-  const [depth, height, width] = shape.length === 2 ? [1, ...shape] : shape;
-  const n = depth * height * width;
-  const body = bytes.subarray(start + headerLen);
-  const types = { "|u1": [Uint8Array, false], "|i1": [Int8Array, false], "<u2": [Uint16Array, false], "<i2": [Int16Array, true] };
-  const type = types[descr];
-  if (!type) throw new Error(`dtype ${descr} is not supported: use 8- or 16-bit little-endian integers`);
-  const [Kind] = type;
-  if (body.byteLength < n * Kind.BYTES_PER_ELEMENT) throw new Error(".npy data is truncated");
-  const raw = new Kind(body.slice(0, n * Kind.BYTES_PER_ELEMENT).buffer);
-  const signed = Kind === Int16Array || Kind === Int8Array;
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < n; i++) {
-    const v = raw[i];
-    if (v < min) min = v;
-    if (v > max) max = v;
-  }
-  const data = signed ? Int16Array.from(raw) : Uint16Array.from(raw);
-  return { depth, height, width, bits: bitsFor(min, max, signed), signed, data };
 }
 
 // A synthetic chest CT: reconstruction circle with padding outside, noisy
@@ -136,7 +92,7 @@ function phantom(depth = 64, height = 256, width = 256) {
       }
     }
   }
-  return { depth, height, width, bits: 12, signed: true, data };
+  return { depth, height, width, bits: 12, signed: true, channels: 1, data };
 }
 
 function openContainer(bytes) {
@@ -153,13 +109,79 @@ async function withTomoz(f) {
   return f(await tomozReady);
 }
 
-async function encode(volume, source, options = {}) {
+function resolveVersion(profile, version, channels) {
+  if (channels === 3 || profile === "turbo") return 2;
+  return version || 0;
+}
+
+async function encodeSource(source, { profile = "balanced", version = 0 } = {}) {
   const tomoz = await tomozReady;
+  const { volume, label, metadata, details, tileOptions = {} } = source;
+  const resolvedVersion = resolveVersion(profile, version, volume.channels ?? 1);
+  const options = {
+    ...tileOptions,
+    profile,
+    ...(resolvedVersion ? { version: resolvedVersion } : {}),
+    ...(metadata ? { metadata } : {}),
+  };
   const t0 = now();
   const bytes = tomoz.encode(volume, options);
   const seconds = (now() - t0) / 1000;
   const opened = await openContainer(bytes);
-  return { ...opened, encoded: { source, rawBytes: volume.data.byteLength, seconds } };
+  lastSource = source;
+  return {
+    ...opened,
+    encoded: {
+      source: label,
+      profile,
+      rawBytes: volume.data.byteLength,
+      seconds,
+      details,
+    },
+  };
+}
+
+async function openFiles({ files, profile = "turbo", version = 2 }) {
+  const list = files.map((f) => ({ name: f.name, bytes: new Uint8Array(f.bytes) }));
+  if (list.length === 0) throw new Error("no files selected");
+
+  if (list.length === 1) {
+    const [{ name, bytes }] = list;
+    const kind = detectKind(name, bytes);
+    if (kind === "tmz") {
+      lastSource = null;
+      return openContainer(bytes);
+    }
+    if (kind === "npy") {
+      const parsed = parseNpy(bytes);
+      return encodeSource({ ...parsed, label: name }, { profile, version });
+    }
+    if (kind === "nifti") {
+      const parsed = await parseNifti(bytes);
+      return encodeSource({ ...parsed, label: name }, { profile, version });
+    }
+    if (kind === "dicom") {
+      const tomoz = await tomozReady;
+      const parsed = stackDicomFiles([{ name, bytes }], tomoz);
+      return encodeSource({ ...parsed, label: name }, { profile, version });
+    }
+    // Unknown extension: try Tomoz container first, then bare DICOM.
+    try {
+      lastSource = null;
+      return await openContainer(bytes);
+    } catch {
+      const tomoz = await tomozReady;
+      const parsed = stackDicomFiles([{ name, bytes }], tomoz);
+      return encodeSource({ ...parsed, label: name }, { profile, version });
+    }
+  }
+
+  // Multiple files (e.g. a DICOM series or folder).
+  const tomoz = await tomozReady;
+  const parsed = stackDicomFiles(list, tomoz);
+  const mod = parsed.details.modality ? `${parsed.details.modality} ` : "";
+  const label = `${mod}DICOM series (${parsed.details.filesUsed} files)`;
+  return encodeSource({ ...parsed, label }, { profile, version });
 }
 
 async function slab(index) {
@@ -183,7 +205,8 @@ async function slab(index) {
 async function slice(z) {
   const index = Math.floor(z / info.slab);
   const { data, ms, cached } = await slab(index);
-  const plane = info.height * info.width;
+  const channels = info.channels || 1;
+  const plane = info.height * info.width * channels;
   const offset = (z - index * info.slab) * plane;
   const out = data.slice(offset, offset + plane);
   return { z, data: out, ms, cached, slab: index, cachedSlabs: [...slabs.keys()] };
@@ -200,13 +223,23 @@ async function verify() {
 }
 
 const handlers = {
-  open: ({ bytes, name }) => {
-    const b = new Uint8Array(bytes);
-    if (name.toLowerCase().endsWith(".npy")) return encode(parseNpy(b), name);
-    return openContainer(b);
+  open: (args) => openFiles(args),
+  reencode: ({ profile, version }) => {
+    if (!lastSource) return null;
+    return encodeSource(lastSource, { profile, version });
   },
   // Small tiles, so that the tile map shows random access at work.
-  phantom: () => encode(phantom(), "synthetic chest CT", { slab: 8, stripe: 64 }),
+  phantom: ({ profile = "turbo", version = 2 } = {}) =>
+    encodeSource(
+      {
+        volume: phantom(),
+        label: "synthetic chest CT",
+        metadata: null,
+        details: { format: "Synthetic CT phantom" },
+        tileOptions: { slab: 8, stripe: 64 },
+      },
+      { profile, version },
+    ),
   slice: ({ z }) => slice(z),
   verify: () => verify(),
   download: () => ({ bytes: container.slice() }),

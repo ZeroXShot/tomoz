@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tomoz Viewer</title>
-<meta name="description" content="Open, verify and compress medical image volumes with Tomoz, entirely in the browser.">
+<meta name="description" content="Open, verify and compress DICOM, NIfTI (.nii/.nii.gz), NumPy and Tomoz medical image volumes entirely in the browser.">
 <style>
 :root {
   --paper: #efe9dc;
@@ -66,8 +66,11 @@ h2::before { content: ""; display: inline-block; width: 6px; height: 6px; margin
   flex-wrap: wrap;
 }
 .tagline { margin: 0; font: 12px/1.4 var(--mono); color: var(--muted); flex: 1; min-width: 240px; }
-.themes { display: flex; }
-.themes button + button { border-left: 0; }
+.themes, .segmented { display: flex; flex-wrap: nowrap; }
+.themes button + button, .segmented button + button { border-left: 0; }
+.segmented { margin: 10px 0 6px; }
+.segmented button { flex: 1; padding: 7px 6px; font-size: 10px; letter-spacing: 0.06em; }
+.field-label { display: block; margin: 10px 0 4px; font: 600 10px/1 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
 
 button, .button {
   font: 600 11px/1 var(--mono);
@@ -88,7 +91,7 @@ button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
 
 main {
   display: grid;
-  grid-template-columns: minmax(300px, 380px) 1fr;
+  grid-template-columns: minmax(310px, 390px) 1fr;
   grid-template-areas: "source viewer" "tiles tiles" "log log";
   gap: 0;
 }
@@ -164,10 +167,18 @@ footer a { color: var(--ink); }
   <section class="panel source">
     <h2>Source</h2>
     <div class="actions">
-      <label class="button">Open .tmz or .npy<input id="file" type="file" accept=".tmz,.npy" hidden></label>
-      <button type="button" id="phantom">Compress a sample CT</button>
+      <label class="button">Open files<input id="file" type="file" accept=".tmz,.dcm,.dicom,.ima,.nii,.nii.gz,.gz,.npy" multiple hidden></label>
+      <label class="button">DICOM folder<input id="folder" type="file" webkitdirectory multiple hidden></label>
+      <button type="button" id="phantom">Sample CT</button>
     </div>
-    <p class="hint">Or drop a file on the page. A .npy array (8- or 16-bit integers, 2-D or 3-D) is compressed here first.</p>
+    <p class="hint">Drop a .tmz, .nii, .nii.gz, .npy, single/multiple .dcm slices, or an entire DICOM folder on the page. Supports grayscale and lossless RGB.</p>
+    <span class="field-label">Compression profile</span>
+    <div class="segmented" role="group" aria-label="Compression profile">
+      <button type="button" data-profile="turbo" data-version="2" aria-pressed="true">Turbo v2</button>
+      <button type="button" data-profile="fast" data-version="2" aria-pressed="false">Fast v2</button>
+      <button type="button" data-profile="balanced" data-version="1" aria-pressed="false">Balanced</button>
+      <button type="button" data-profile="max" data-version="1" aria-pressed="false">Max</button>
+    </div>
     <p class="status"><canvas id="status-lamp" width="16" height="16"></canvas><span id="status"></span></p>
     <h2>Header</h2>
     <dl id="header"></dl>
@@ -186,10 +197,10 @@ footer a { color: var(--ink); }
     </div>
     <div id="stage">
       <canvas id="view" role="img" aria-label="Current slice"></canvas>
-      <p class="empty">No volume open.<br>Slices are decoded on demand: only the tiles of the slab on screen.</p>
+      <p class="empty">No volume open.<br>Open or drop .tmz, .dcm (or a DICOM folder), .nii/.nii.gz, or .npy.<br>Slices decode on demand: only the tiles of the slab on screen.</p>
     </div>
     <input id="slice" type="range" min="0" max="0" value="0" disabled aria-label="Slice">
-    <p class="hint">Mouse wheel, arrow keys or the slider move through slices. Drag on the image to set window and level.</p>
+    <p class="hint">Mouse wheel, arrow keys or the slider move through slices. Drag on the image to adjust window and level.</p>
   </section>
   <section class="panel tiles">
     <h2>Tiles</h2>
@@ -202,7 +213,7 @@ footer a { color: var(--ink); }
   </section>
 </main>
 <footer>
-  Tomoz is open source (Apache-2.0). The decoder in this page computes exactly the same integers as the native library, so the SHA-256 check above holds on every platform.
+  Tomoz is open source (Apache-2.0). The WebAssembly codec computes the same integer predictions as the native library, so SHA-256 verification and NIfTI-1 headers hold bit-for-bit across platforms.
 </footer>
 <script type="module" src="viewer.mjs"></script>
 </body>

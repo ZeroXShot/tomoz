@@ -1,6 +1,7 @@
-// The demo viewer: opens a Tomoz container (or compresses a .npy volume or a
-// synthetic phantom) in the browser, shows slices with random access, and
-// verifies the decoded samples against the SHA-256 in the header.
+// The demo viewer: opens a Tomoz container — or compresses DICOM (.dcm /
+// folders), NIfTI-1 (.nii / .nii.gz), NumPy (.npy) or a synthetic phantom —
+// entirely in the browser, renders grayscale and RGB slices with tile-level
+// random access, and verifies decoded samples against the header SHA-256.
 
 import { colors, ditherTile, lamp, tileMap, wordmark } from "./pixel.mjs";
 
@@ -64,7 +65,12 @@ const view = {
   window: 400,
   level: 40,
   auto: true,
+  invert: false,
   cached: [],
+  profile: "turbo",
+  version: 2,
+  downloadName: "volume.tmz",
+  canReencode: false,
 };
 
 // ---------------------------------------------------------------- header
@@ -79,33 +85,66 @@ function row(term, value, wide = false) {
 }
 
 function showHeader(info, bytes, encoded) {
-  const n = info.depth * info.height * info.width;
+  const channels = info.channels || 1;
+  const samples = info.depth * info.height * info.width * channels;
   const stripes = Math.ceil(info.height / info.stripe);
   const slabs = Math.ceil(info.depth / info.slab);
+  const shapeText =
+    channels === 3
+      ? `${info.depth} × ${info.height} × ${info.width} × 3 (RGB)`
+      : `${info.depth} × ${info.height} × ${info.width}`;
+  const fmtText = `TMZ${info.version || 1} (${info.predictor || "neural"}${info.colorTransform === "ycocgr" ? " + YCoCg-R" : ""})`;
   const items = [
-    row("shape", `${info.depth} × ${info.height} × ${info.width}`),
-    row("samples", `${info.bits}-bit ${info.signed ? "signed" : "unsigned"}`),
+    row("format", fmtText),
+    row("shape", shapeText),
+    row("samples", `${info.bits}-bit ${info.signed ? "signed" : "unsigned"}${channels === 3 ? " RGB" : ""}`),
     row("tiles", `${info.tiles}: ${plural(slabs, "slab")} of ${info.slab} slices × ${plural(stripes, "stripe")} of ${info.stripe} rows`),
     row("packing", info.packed ? "histogram" : "none"),
     row("container", bytesText(bytes)),
-    row("rate", `${((8 * bytes) / n).toFixed(3)} bits per voxel`),
-    row("ratio", `${((2 * n) / bytes).toFixed(2)} : 1 against 16-bit samples`),
-    row("2-D model", info.model2d, true),
-    row("3-D model", info.model3d, true),
-    row("SHA-256", info.sha256, true),
+    row("rate", `${((8 * bytes) / samples).toFixed(3)} bits per ${channels === 3 ? "sample" : "voxel"}`),
+    row("ratio", `${((2 * samples) / bytes).toFixed(2)} : 1 against 16-bit samples`),
   ];
-  if (encoded) {
-    const mbs = encoded.rawBytes / 1e6 / encoded.seconds;
-    items.splice(4, 0, row("encoded", `${encoded.source}, ${(encoded.seconds * 1000).toFixed(0)} ms (${mbs.toFixed(1)} MB/s)`));
+  if (info.metadataBytes > 0) {
+    items.push(row("metadata", `${bytesText(info.metadataBytes)}${encoded?.details?.niftiHeaderPreserved ? " (NIfTI-1 header)" : ""}`));
   }
+  if (encoded) {
+    const mbs = encoded.rawBytes / 1e6 / Math.max(1e-6, encoded.seconds);
+    items.splice(
+      5,
+      0,
+      row("encoded", `${encoded.source} [${encoded.profile}], ${(encoded.seconds * 1000).toFixed(0)} ms (${mbs.toFixed(1)} MB/s)`),
+    );
+    const d = encoded.details;
+    if (d?.modality) items.push(row("modality", d.modality));
+    if (d?.spacingMm) items.push(row("spacing", `${d.spacingMm.map((v) => v.toFixed(2)).join(" × ")} mm`));
+    else if (d?.pixelSpacing) {
+      const sp = d.sliceThickness
+        ? `${d.sliceThickness.toFixed(2)} × ${d.pixelSpacing[0].toFixed(2)} × ${d.pixelSpacing[1].toFixed(2)} mm`
+        : `${d.pixelSpacing[0].toFixed(2)} × ${d.pixelSpacing[1].toFixed(2)} mm`;
+      items.push(row("spacing", sp));
+    }
+    if (d?.seriesUid) items.push(row("series UID", d.seriesUid, true));
+  }
+  if (info.predictor !== "turbo") {
+    items.push(row("2-D model", info.model2d, true));
+    items.push(row("3-D model", info.model3d, true));
+  }
+  items.push(row("SHA-256", info.sha256, true));
   $("header").replaceChildren(...items.flat());
 }
 
 // ---------------------------------------------------------------- slices
 
 // Window from the 1st to the 99th percentile, ignoring the lowest value
-// (padding outside the field of view, or background).
+// (padding outside the field of view, or background). For RGB, default to the
+// natural full sample range [0, 2^bits - 1].
 function autoWindow(pixels) {
+  if ((view.info?.channels || 1) === 3) {
+    const maxVal = (1 << view.info.bits) - 1;
+    view.window = Math.max(1, maxVal);
+    view.level = Math.round(maxVal / 2);
+    return;
+  }
   const step = Math.max(1, Math.floor(pixels.length / 40000));
   let min = Infinity;
   for (let i = 0; i < pixels.length; i += step) min = Math.min(min, pixels[i]);
@@ -132,15 +171,28 @@ function render() {
   const lo = view.level - view.window / 2;
   const scale = 255 / view.window;
   const out = image.data;
-  for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
-    const v = Math.max(0, Math.min(255, (pixels[i] - lo) * scale)) | 0;
-    out[j] = v;
-    out[j + 1] = v;
-    out[j + 2] = v;
-    out[j + 3] = 255;
+  if ((info.channels || 1) === 3) {
+    const nPix = info.width * info.height;
+    for (let i = 0, s = 0, j = 0; i < nPix; i++, s += 3, j += 4) {
+      out[j] = Math.max(0, Math.min(255, (pixels[s] - lo) * scale)) | 0;
+      out[j + 1] = Math.max(0, Math.min(255, (pixels[s + 1] - lo) * scale)) | 0;
+      out[j + 2] = Math.max(0, Math.min(255, (pixels[s + 2] - lo) * scale)) | 0;
+      out[j + 3] = 255;
+    }
+    $("wl").textContent = view.auto ? `RGB ${info.bits}-bit (true color)` : `RGB W ${view.window}  L ${view.level}`;
+  } else {
+    const invert = view.invert;
+    for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
+      let v = Math.max(0, Math.min(255, (pixels[i] - lo) * scale)) | 0;
+      if (invert) v = 255 - v;
+      out[j] = v;
+      out[j + 1] = v;
+      out[j + 2] = v;
+      out[j + 3] = 255;
+    }
+    $("wl").textContent = `W ${view.window}  L ${view.level}${view.auto ? "  (auto)" : ""}${invert ? "  (inv)" : ""}`;
   }
   g.putImageData(image, 0, 0);
-  $("wl").textContent = `W ${view.window}  L ${view.level}${view.auto ? "  (auto)" : ""}`;
   fitCanvas();
 }
 
@@ -199,12 +251,25 @@ async function showSlice(z) {
 
 // ---------------------------------------------------------------- opening
 
-async function opened(result, label) {
+function suggestedTmzName(label) {
+  const clean = String(label || "volume")
+    .replace(/\.nii\.gz$/i, "")
+    .replace(/\.(tmz|nii|dcm|dicom|ima|npy)$/i, "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `${clean || "volume"}.tmz`;
+}
+
+async function opened(result, label, keepSlice = false) {
+  const prevZ = view.z;
   view.info = result.info;
   view.bytes = result.bytes;
   view.shown = -1;
   view.cached = [];
   view.auto = true;
+  view.invert = result.encoded?.details?.photometric === "MONOCHROME1";
+  view.canReencode = Boolean(result.encoded);
+  view.downloadName = suggestedTmzName(result.encoded?.source || label);
   showHeader(result.info, result.bytes, result.encoded);
   $("slice").max = String(result.info.depth - 1);
   $("slice").disabled = result.info.depth < 2;
@@ -214,20 +279,70 @@ async function opened(result, label) {
   $("verify-result").textContent = "";
   document.body.classList.add("loaded");
   setStatus("on", label);
-  log(result.encoded ? `compressed ${label}: ${bytesText(result.encoded.rawBytes)} → ${bytesText(result.bytes)}` : `opened ${label}`);
-  await showSlice(Math.floor(result.info.depth / 2));
+  if (result.encoded) {
+    const d = result.encoded.details;
+    const extra =
+      d?.filesSkipped > 0
+        ? ` (${d.filesUsed} used, ${d.filesSkipped} skipped${d.seriesCount > 1 ? ` across ${d.seriesCount} series` : ""})`
+        : "";
+    log(
+      `compressed ${label} [${result.encoded.profile}]: ${bytesText(result.encoded.rawBytes)} → ${bytesText(result.bytes)}${extra}`,
+    );
+  } else {
+    log(`opened ${label}`);
+  }
+  const targetZ = keepSlice ? Math.min(prevZ, result.info.depth - 1) : Math.floor(result.info.depth / 2);
+  await showSlice(targetZ);
 }
 
-async function openFile(file) {
-  setStatus("busy", `reading ${file.name}`);
+async function openFileList(fileList) {
+  const files = Array.from(fileList).filter((f) => f && f.size > 0);
+  if (files.length === 0) return;
+  const label = files.length === 1 ? files[0].name : `${files.length} files`;
+  setStatus("busy", `reading ${label}`);
   try {
-    const buffer = await file.arrayBuffer();
-    if (file.name.toLowerCase().endsWith(".npy")) setStatus("busy", `compressing ${file.name}`);
-    await opened(await call("open", { bytes: buffer, name: file.name }, [buffer]), file.name);
+    const payloads = [];
+    const transfers = [];
+    for (const f of files) {
+      const buf = await f.arrayBuffer();
+      payloads.push({ name: f.webkitRelativePath || f.name, bytes: buf });
+      transfers.push(buf);
+    }
+    const lower = files[0].name.toLowerCase();
+    const isTmz = files.length === 1 && lower.endsWith(".tmz");
+    if (!isTmz) setStatus("busy", `compressing ${label} (${view.profile})`);
+    const res = await call(
+      "open",
+      { files: payloads, profile: view.profile, version: view.version },
+      transfers,
+    );
+    await opened(res, res.encoded?.source || files[0].name);
   } catch (e) {
     setStatus("fail", e.message);
     log(`error: ${e.message}`);
   }
+}
+
+async function collectDroppedFiles(dataTransfer) {
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items.map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (entries.length === 0) return Array.from(dataTransfer.files || []);
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      const f = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push(f);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (batch.length === 0) break;
+        for (const child of batch) await walk(child);
+      }
+    }
+  };
+  for (const e of entries) await walk(e);
+  return out;
 }
 
 async function openUrl(url) {
@@ -237,7 +352,12 @@ async function openUrl(url) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const buffer = await response.arrayBuffer();
     const name = new URL(url, location.href).pathname.split("/").pop() || "container";
-    await opened(await call("open", { bytes: buffer, name }, [buffer]), name);
+    const res = await call(
+      "open",
+      { files: [{ name, bytes: buffer }], profile: view.profile, version: view.version },
+      [buffer],
+    );
+    await opened(res, name);
   } catch (e) {
     setStatus("fail", `${url}: ${e.message}`);
   }
@@ -267,12 +387,12 @@ async function save() {
   const { bytes } = await call("download");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-  a.download = "volume.tmz";
+  a.download = view.downloadName;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 }
 
-// ---------------------------------------------------------------- theme
+// ---------------------------------------------------------------- theme & profile
 
 function applyTheme(theme) {
   if (theme) document.documentElement.dataset.theme = theme;
@@ -295,17 +415,45 @@ function storedTheme() {
   }
 }
 
+async function selectProfile(profile, version) {
+  view.profile = profile;
+  view.version = version;
+  for (const b of document.querySelectorAll("[data-profile]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.profile === profile));
+  }
+  if (view.canReencode) {
+    setStatus("busy", `re-compressing with ${profile}`);
+    try {
+      const res = await call("reencode", { profile, version });
+      if (res) await opened(res, res.encoded?.source || "volume", true);
+    } catch (e) {
+      setStatus("fail", e.message);
+      log(`error: ${e.message}`);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- wiring
 
-$("file").addEventListener("change", (e) => e.target.files[0] && openFile(e.target.files[0]));
+$("file").addEventListener("change", (e) => {
+  if (e.target.files?.length) openFileList(e.target.files);
+  e.target.value = "";
+});
+$("folder").addEventListener("change", (e) => {
+  if (e.target.files?.length) openFileList(e.target.files);
+  e.target.value = "";
+});
 $("phantom").addEventListener("click", async () => {
-  setStatus("busy", "generating and compressing a 64 × 256 × 256 synthetic chest CT");
+  setStatus("busy", `generating and compressing 64 × 256 × 256 synthetic chest CT (${view.profile})`);
   try {
-    await opened(await call("phantom"), "synthetic chest CT");
+    await opened(await call("phantom", { profile: view.profile, version: view.version }), "synthetic chest CT");
   } catch (e) {
     setStatus("fail", e.message);
   }
 });
+for (const b of document.querySelectorAll("[data-profile]")) {
+  b.addEventListener("click", () => selectProfile(b.dataset.profile, Number(b.dataset.version)));
+}
 $("verify").addEventListener("click", verify);
 $("save").addEventListener("click", save);
 $("slice").addEventListener("input", (e) => showSlice(Number(e.target.value)));
@@ -323,11 +471,16 @@ drop.addEventListener("dragover", (e) => {
 drop.addEventListener("dragleave", (e) => {
   if (e.target === document.body || !document.body.contains(e.relatedTarget)) document.body.classList.remove("dragging");
 });
-drop.addEventListener("drop", (e) => {
+drop.addEventListener("drop", async (e) => {
   e.preventDefault();
   document.body.classList.remove("dragging");
-  const file = e.dataTransfer.files[0];
-  if (file) openFile(file);
+  try {
+    const files = await collectDroppedFiles(e.dataTransfer);
+    if (files.length > 0) await openFileList(files);
+  } catch (err) {
+    setStatus("fail", err.message);
+    log(`error: ${err.message}`);
+  }
 });
 
 const stage = $("view");
@@ -359,7 +512,7 @@ stage.addEventListener(
   { passive: false },
 );
 document.addEventListener("keydown", (e) => {
-  if (!view.info || e.target instanceof HTMLInputElement && e.target.type !== "range") return;
+  if (!view.info || (e.target instanceof HTMLInputElement && e.target.type !== "range")) return;
   const step = { ArrowUp: -1, ArrowDown: 1, PageUp: -10, PageDown: 10 }[e.key];
   if (step === undefined) return;
   e.preventDefault();
@@ -382,6 +535,6 @@ new ResizeObserver(() => {
 }).observe($("stage"));
 
 applyTheme(storedTheme());
-setStatus("off", "no volume: open a .tmz container or a .npy array, or compress the phantom");
+setStatus("off", "no volume: open or drop .tmz, .dcm (or folder), .nii/.nii.gz, .npy, or click Sample CT");
 const src = new URLSearchParams(location.search).get("src");
 if (src) openUrl(src);

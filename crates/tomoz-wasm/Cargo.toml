@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 # Single-threaded: WebAssembly modules run in one worker; parallelism, if
 # wanted, comes from several workers decoding slice ranges.
 tomoz-codec.workspace = true
+tomoz-dicom.workspace = true
 
 [lints]
 workspace = true
