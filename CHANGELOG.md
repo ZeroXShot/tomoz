@@ -73,6 +73,13 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
     encoder worker while preserving the active container), determinate DICOM
     series stacking progress, and a corner decoding badge for cold slabs.
 
+### Fixed
+
+- **Gateway (`tomoz-gateway`):** start SQLite index write transactions with
+  `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) instead of `DEFERRED` so
+  concurrent WAL readers transiently inspecting the WAL header can never trigger
+  an immediate `SQLITE_BUSY` error that bypasses `busy_timeout`.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

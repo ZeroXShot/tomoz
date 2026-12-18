@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::{Digest as _, Md5};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::Sha256;
 use tomoz_codec::{DecodeOptions, EncodeOptions, Model, ModelSet};
 
@@ -670,7 +670,7 @@ impl Store {
         let modified = now();
         let released = {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             self.require_bucket(&tx, bucket)?;
             let released = Self::release(&tx, bucket, key)?;
             tx.execute(
@@ -905,7 +905,7 @@ impl Store {
     pub fn delete(&self, bucket: &str, key: &str) -> Result<(), StoreError> {
         let released = {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             self.require_bucket(&tx, bucket)?;
             let r = Self::release(&tx, bucket, key)?;
             tx.commit()?;
@@ -1114,7 +1114,7 @@ impl Store {
         write_atomic(&self.dir.join("tmp"), &self.archive_path(&file), &bytes)?;
         let moved = {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO archives (file, series, live, bytes, input_bytes, created) VALUES (?1, ?2, 0, ?3, ?4, ?5)",
                 params![file, series, bytes.len() as i64, report.input_bytes as i64, now()],
@@ -1192,7 +1192,7 @@ impl Store {
         write_atomic(&self.dir.join("tmp"), &self.part_path(&blob), body)?;
         let result: Result<Option<String>, StoreError> = (|| {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3",
@@ -1309,7 +1309,7 @@ impl Store {
         let cutoff = now() - max_age_secs as i64;
         let (reaped, blobs): (usize, Vec<String>) = {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let blobs = {
                 let mut stmt =
                     tx.prepare("SELECT p.blob FROM parts p JOIN uploads u ON u.id = p.upload WHERE u.created <= ?1")?;
@@ -1335,7 +1335,7 @@ impl Store {
         self.upload_exists(bucket, key, upload)?;
         let blobs: Vec<String> = {
             let mut db = self.db();
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let blobs = {
                 let mut stmt = tx.prepare("SELECT blob FROM parts WHERE upload = ?1")?;
                 let rows = stmt.query_map([upload], |r| r.get(0))?;
