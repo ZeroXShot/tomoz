@@ -121,9 +121,10 @@ pub struct CompactionConfig {
     /// Slices per tile in archives (smaller tiles make single-object reads
     /// cheaper; larger ones compress slightly better).
     pub slab: u16,
-    /// Built-in predictor profile (`fast`, `balanced` or `max`). Archives
-    /// written with `fast` or `max` need Tomoz 0.3 or later to be read;
-    /// keep `balanced` while older readers access the data directory.
+    /// Built-in predictor profile (`turbo`, `fast`, `balanced` or `max`).
+    /// Since Tomoz 0.5, compacted archives use `TMZ2` containers by default
+    /// (requiring Tomoz 0.5 or later to read; all earlier `TMZ1`/`TMZ2`
+    /// archives remain transparently readable).
     pub profile: CompactionProfile,
 }
 

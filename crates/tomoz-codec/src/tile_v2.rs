@@ -24,9 +24,11 @@ use crate::volume::Sample;
 const LANES: usize = 4;
 /// Minimum tile width that splits into 4 column strips.
 const MIN_PARALLEL_WIDTH: usize = 16;
-/// Target maximum samples per rANS histogram block (~1M samples = 4 slices of
-/// 512×512: amortizes histogram build and keeps encoder scratch <= 2 MiB/tile).
-const TARGET_BLOCK_SAMPLES: usize = 1_048_576;
+/// Maximum number of token contexts in a `TMZ2` block (`u32` active mask).
+/// Legacy v0.4 `TMZ2` uses `0..20`; enhanced v0.5 `TMZ2` uses up to `32`.
+const MAX_V2_CONTEXTS: usize = 32;
+/// Target maximum samples per rANS histogram block in `TMZ2` (4 slices of 512×512).
+const BLOCK_SAMPLES: usize = 1_048_576;
 
 /// Direct ZigZag quotients `< DIRECT` are coded directly as tokens `0..14`.
 const DIRECT: u32 = 14;
@@ -37,7 +39,7 @@ const MAX_K: i64 = 14;
 
 /// Reciprocal table `floor(2^22 / s)` for computing the 3-D blend weight
 /// `alpha = clamp((d_spat * INV_ALPHA[sum] + 2^17) >> 18, 0, 16)` without division.
-const INV_ALPHA_LEN: usize = 2048;
+const INV_ALPHA_LEN: usize = 1024;
 const INV_ALPHA: [u32; INV_ALPHA_LEN] = {
     let mut t = [0u32; INV_ALPHA_LEN];
     let mut i = 1;
@@ -89,7 +91,7 @@ impl Predictor {
 
 /// Tag stored in the encoder's per-lane op buffer for backward rANS coding.
 /// - Bit 15 = 1: flat flag (`bits 1..3` = flat context `0..4`, `bit 0` = flag bool `1 => not equal`)
-/// - Bit 15 = 0: residual token (`bits 4..9` = token context `0..20`, `bits 0..4` = token `0..16`)
+/// - Bit 15 = 0: residual token (`bits 4..9` = token context `0..32`, `bits 0..4` = token `0..16`)
 #[inline(always)]
 fn op_flat(ctx: usize, not_equal: bool) -> u16 {
     0x8000 | ((ctx as u16) << 1) | u16::from(not_equal)
@@ -128,15 +130,39 @@ fn turbo_plan(a4: u32) -> (u32, usize) {
     }
 }
 
-/// Computes `(predicted, k, token_ctx)` from neural `(mu16, log_scale8)`.
+/// Computes `(predicted, k, token_ctx)` from neural `(mu16, log_scale8)` for legacy v0.4 `TMZ2`.
 #[inline(always)]
-fn neural_plan(mu16: i64, log_scale8: i64) -> (i32, u32, usize) {
+fn neural_plan_legacy(mu16: i64, log_scale8: i64) -> (i32, u32, usize) {
     let predicted = ((mu16 + 8) >> 4) as i32;
     let l = log_scale8;
-    // ZigZag doubles residual magnitude, so shift `k` up by 1 vs unsigned `|e|`.
     let k = (l >> 3).clamp(0, MAX_K);
     let token_ctx = if k == 0 { ((l + 16) >> 1).clamp(0, 15) as usize } else { 16 + ((l & 7) >> 1) as usize };
     (predicted, k as u32, token_ctx)
+}
+
+/// Computes `(predicted, k, token_ctx, flip)` from neural `(mu16, log_scale8)`
+/// for enhanced v0.5 `TMZ2`:
+/// - `k = clamp(l >> 3, 0, 14)` aligns ZigZag (`u ≈ 2|e|`) with the 14 direct tokens;
+/// - `flip = frac > 0` folds the sub-pixel mean skew so the higher-probability side
+///   always maps to odd ZigZag tokens (`1, 3, 5, ...`);
+/// - 24 contexts (`0..24`) partition `k = 0` (`l ∈ -16..=7`) by 12 scale buckets ×
+///   2 fractional skew buckets (`|frac| >= 4`), and 8 contexts (`24..32`) give full
+///   sub-octave scale resolution for `k >= 1`.
+#[inline(always)]
+fn neural_plan_enhanced(mu16: i64, log_scale8: i64) -> (i32, u32, usize, bool) {
+    let predicted = ((mu16 + 8) >> 4) as i32;
+    let frac = mu16 - 16 * i64::from(predicted);
+    let flip = frac > 0;
+    let l = log_scale8;
+    let k = (l >> 3).clamp(0, MAX_K);
+    let ctx = if k == 0 {
+        let scale_b = ((l + 16) >> 1).clamp(0, 11) as usize;
+        let skew = usize::from(frac.unsigned_abs() >= 4);
+        scale_b * 2 + skew
+    } else {
+        24 + (l & 7) as usize
+    };
+    (predicted, k as u32, ctx, flip)
 }
 
 #[cold]
@@ -159,10 +185,10 @@ fn decode_escape(br: &mut BitReader<'_>) -> Result<u32, Error> {
 }
 
 #[inline(always)]
-fn encode_residual(
+fn encode_residual<const C: usize>(
     ops: &mut Vec<u16>,
     bw: &mut BitWriter,
-    counts: &mut [[u32; TOKENS]; TOKEN_CONTEXTS],
+    counts: &mut [[u32; TOKENS]; C],
     ctx: usize,
     k: u32,
     e: i32,
@@ -209,18 +235,19 @@ fn decode_residual(
     Ok(zigzag_decode(u))
 }
 
-/// Computes block slice count so each block stays near `TARGET_BLOCK_SAMPLES`.
+/// Computes block slice count for a `TMZ2` tile (targeting ≈ 1 M samples per block
+/// so static table headers stay below 0.008 bps even on narrow `128×128` PET slices).
 fn choose_block_slices(geom: TileGeom) -> usize {
     let plane = geom.height.saturating_mul(geom.width).max(1);
-    (TARGET_BLOCK_SAMPLES / plane).clamp(1, geom.depth.min(u16::MAX as usize))
+    (BLOCK_SAMPLES / plane).clamp(1, geom.depth.min(u16::MAX as usize))
 }
 
-/// Compact 8-byte per-column far-context for [`Predictor::Turbo`].
-/// Packs all per-column metadata into a single 64-bit load in the 4-lane loop.
+/// Per-column far-context for [`Predictor::Turbo`] (8 bytes, cache-line compact).
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct TurboFar {
-    /// Vertical inter-slice prediction `p + n - pn` (unused in 2-D).
+    /// Vertical inter-slice prediction `p + n - pn` in 3-D, or precomputed
+    /// NE-stabilized 2-D far term `2*n - nw + ne + 2` in enhanced 2-D mode.
     p_vert: i32,
     /// Clamped far gradient activity (`d_far`, up to `u16::MAX`).
     d_far: u16,
@@ -246,7 +273,7 @@ impl TurboRow {
         Ok(())
     }
 
-    fn compute_2d(&mut self, cur: &Plane, y: usize) {
+    fn compute_2d<const ENHANCED: bool>(&mut self, cur: &Plane, y: usize) {
         let yi = y as isize;
         let n = cur.row_slice(yi - 1, 0);
         let nw = cur.row_slice(yi - 1, -1);
@@ -256,7 +283,7 @@ impl TurboRow {
             let (nv, nwv, nev, nnv) = (i32::from(nv), i32::from(nwv), i32::from(nev), i32::from(nnv));
             let d = (nv - nwv).unsigned_abs() + (nv - nev).unsigned_abs() + (nnv - nv).unsigned_abs();
             *dst = TurboFar {
-                p_vert: 0,
+                p_vert: if ENHANCED { 2 * nv - nwv + nev + 2 } else { 0 },
                 d_far: d.min(u32::from(u16::MAX)) as u16,
                 alpha: 0,
                 flat_ok: u8::from(((nv ^ nwv) | (nv ^ nev)) == 0),
@@ -299,30 +326,32 @@ impl TurboRow {
     }
 }
 
-/// Reusable heap-allocated rANS table bank (80 KiB) shared across all blocks
-/// of a tile so parsing a block never zeroes or copies 80 KiB on the stack.
-struct TableBank {
-    tables: Box<[RansTable<TOKENS>; TOKEN_CONTEXTS]>,
+/// Reusable heap-allocated rANS table bank shared across all blocks of a tile
+/// (`C = 20` -> 80 KiB for `Turbo`; `C = 32` -> 128 KiB for enhanced `Neural`)
+/// so parsing a block never zeroes or copies tables on the stack.
+struct TableBank<const C: usize> {
+    tables: Box<[RansTable<TOKENS>; C]>,
     active_mask: u32,
 }
 
-impl TableBank {
+impl<const C: usize> TableBank<C> {
     fn new() -> Self {
         Self { tables: Box::new(core::array::from_fn(|_| RansTable::empty())), active_mask: 0 }
     }
 }
 
-/// Per-block encoder accumulator across up to 4 lanes.
-struct BlockAccum {
+/// Per-block encoder accumulator across up to 4 lanes, reusing all buffers across blocks.
+struct BlockAccum<const C: usize> {
     num_lanes: usize,
     ops: [Vec<u16>; LANES],
     bits: [BitWriter; LANES],
-    token_counts: [[u32; TOKENS]; TOKEN_CONTEXTS],
+    encoders: [RansEncoder; LANES],
+    token_counts: [[u32; TOKENS]; C],
     flat_counts: [[u32; 2]; FLAT_CONTEXTS],
-    bank: TableBank,
+    bank: TableBank<C>,
 }
 
-impl BlockAccum {
+impl<const C: usize> BlockAccum<C> {
     fn new(num_lanes: usize, approx_per_lane: usize) -> Self {
         Self {
             num_lanes,
@@ -330,7 +359,10 @@ impl BlockAccum {
             bits: core::array::from_fn(|l| {
                 if l < num_lanes { BitWriter::with_capacity(approx_per_lane / 2) } else { BitWriter::new() }
             }),
-            token_counts: [[0; TOKENS]; TOKEN_CONTEXTS],
+            encoders: core::array::from_fn(|l| {
+                if l < num_lanes { RansEncoder::with_capacity(approx_per_lane / 4) } else { RansEncoder::new() }
+            }),
+            token_counts: [[0; TOKENS]; C],
             flat_counts: [[0; 2]; FLAT_CONTEXTS],
             bank: TableBank::new(),
         }
@@ -339,13 +371,14 @@ impl BlockAccum {
     fn reset(&mut self) {
         for l in 0..self.num_lanes {
             self.ops[l].clear();
-            self.bits[l] = BitWriter::with_capacity(self.ops[l].capacity() / 2);
+            self.bits[l].reset();
+            self.encoders[l].reset();
         }
-        self.token_counts = [[0; TOKENS]; TOKEN_CONTEXTS];
+        self.token_counts = [[0; TOKENS]; C];
         self.flat_counts = [[0; 2]; FLAT_CONTEXTS];
     }
 
-    /// Finalizes the block's static histograms and emits header + rANS/bit streams into `out`.
+    /// Finalizes the block's static histograms and emits header + rANS/bit streams directly into `out`.
     fn flush_into(&mut self, out: &mut Vec<u8>) {
         let mut flat_p0 = [512u16; FLAT_CONTEXTS];
         let mut has_flat = false;
@@ -357,9 +390,9 @@ impl BlockAccum {
             }
         }
         let mut active_mask = 0u32;
-        for ctx in 0..TOKEN_CONTEXTS {
+        for ctx in 0..C {
             if let Some(freqs) = RansTable::normalize_counts(&self.token_counts[ctx])
-                && self.bank.tables[ctx].fill_from_freqs(freqs)
+                && self.bank.tables[ctx].fill_encode_freqs(freqs)
             {
                 active_mask |= 1u32 << ctx;
             }
@@ -373,15 +406,15 @@ impl BlockAccum {
             }
         }
         out.extend_from_slice(&active_mask.to_le_bytes());
-        for ctx in 0..TOKEN_CONTEXTS {
+        for ctx in 0..C {
             if (active_mask & (1u32 << ctx)) != 0 {
                 self.bank.tables[ctx].write(out);
             }
         }
-        let mut rans_streams: [Vec<u8>; LANES] = core::array::from_fn(|_| Vec::new());
-        let mut bit_streams: [Vec<u8>; LANES] = core::array::from_fn(|_| Vec::new());
+
+        let tables = &*self.bank.tables;
         for l in 0..self.num_lanes {
-            let mut enc = RansEncoder::with_capacity(self.ops[l].len() / 4);
+            let enc = &mut self.encoders[l];
             for &op in self.ops[l].iter().rev() {
                 if op & 0x8000 != 0 {
                     let ctx = ((op >> 1) & 3) as usize;
@@ -390,19 +423,26 @@ impl BlockAccum {
                 } else {
                     let ctx = (op >> 4) as usize;
                     let sym = (op & 0xF) as usize;
-                    enc.put_symbol(&self.bank.tables[ctx], sym);
+                    enc.put_symbol(&tables[ctx], sym);
                 }
             }
-            rans_streams[l] = enc.finish();
-            bit_streams[l] = core::mem::take(&mut self.bits[l]).finish();
+        }
+
+        let mut bit_lens = [0usize; LANES];
+        let mut total_payload = 0usize;
+        for (l, bl_slot) in bit_lens.iter_mut().enumerate().take(self.num_lanes) {
+            let bl = self.bits[l].finish_slice().len();
+            *bl_slot = bl;
+            total_payload += self.encoders[l].encoded_len() + bl;
+        }
+        out.reserve(self.num_lanes * 8 + total_payload);
+        for (l, &bl) in bit_lens.iter().enumerate().take(self.num_lanes) {
+            out.extend_from_slice(&(self.encoders[l].encoded_len() as u32).to_le_bytes());
+            out.extend_from_slice(&(bl as u32).to_le_bytes());
         }
         for l in 0..self.num_lanes {
-            out.extend_from_slice(&(rans_streams[l].len() as u32).to_le_bytes());
-            out.extend_from_slice(&(bit_streams[l].len() as u32).to_le_bytes());
-        }
-        for l in 0..self.num_lanes {
-            out.extend_from_slice(&rans_streams[l]);
-            out.extend_from_slice(&bit_streams[l]);
+            self.encoders[l].append_to(out);
+            out.extend_from_slice(self.bits[l].finish_slice());
         }
     }
 }
@@ -416,7 +456,13 @@ struct BlockStreams<'a> {
 }
 
 impl<'a> BlockStreams<'a> {
-    fn parse(bytes: &'a [u8], pos: &mut usize, expected_lanes: usize, bank: &mut TableBank) -> Result<Self, Error> {
+    fn parse<const C: usize>(
+        bytes: &'a [u8],
+        pos: &mut usize,
+        expected_lanes: usize,
+        max_contexts: usize,
+        bank: &mut TableBank<C>,
+    ) -> Result<Self, Error> {
         let flags = *bytes.get(*pos).ok_or(Error::Corrupt("TMZ2 truncated block flags"))?;
         *pos += 1;
         if flags & !0x03 != 0 {
@@ -442,11 +488,11 @@ impl<'a> BlockStreams<'a> {
         let mask_raw = bytes.get(*pos..*pos + 4).ok_or(Error::Corrupt("TMZ2 truncated context mask"))?;
         *pos += 4;
         let active_mask = u32::from_le_bytes([mask_raw[0], mask_raw[1], mask_raw[2], mask_raw[3]]);
-        if active_mask >> TOKEN_CONTEXTS != 0 {
+        if max_contexts < 32 && (active_mask >> max_contexts) != 0 {
             return Err(Error::Corrupt("TMZ2 unknown token context bit"));
         }
         bank.active_mask = active_mask;
-        for ctx in 0..TOKEN_CONTEXTS {
+        for ctx in 0..max_contexts {
             if (active_mask & (1u32 << ctx)) != 0 && !bank.tables[ctx].read_into(bytes, pos) {
                 return Err(Error::Corrupt("TMZ2 invalid rANS table"));
             }
@@ -500,12 +546,22 @@ pub(crate) fn encode<S: Sample>(
     predictor: Predictor,
     models: Option<&ModelSet>,
     max_value: i64,
+    enhanced: bool,
 ) -> Result<Vec<u8>, Error> {
-    match predictor {
-        Predictor::Turbo => encode_turbo(samples, vol_height, vol_width, geom, offset, rank, max_value),
-        Predictor::Neural => {
+    match (predictor, enhanced) {
+        (Predictor::Turbo, true) => {
+            encode_turbo::<S, true>(samples, vol_height, vol_width, geom, offset, rank, max_value)
+        }
+        (Predictor::Turbo, false) => {
+            encode_turbo::<S, false>(samples, vol_height, vol_width, geom, offset, rank, max_value)
+        }
+        (Predictor::Neural, true) => {
             let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
-            encode_neural(samples, vol_height, vol_width, geom, offset, rank, models, max_value)
+            encode_neural::<S, true>(samples, vol_height, vol_width, geom, offset, rank, models, max_value)
+        }
+        (Predictor::Neural, false) => {
+            let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
+            encode_neural::<S, false>(samples, vol_height, vol_width, geom, offset, rank, models, max_value)
         }
     }
 }
@@ -517,13 +573,19 @@ pub(crate) fn decode_rows_with(
     predictor: Predictor,
     models: Option<&ModelSet>,
     max_value: i64,
+    enhanced: bool,
     row_sink: impl FnMut(usize, usize, &[u16]),
 ) -> Result<(), Error> {
-    match predictor {
-        Predictor::Turbo => decode_turbo(bytes, geom, max_value, row_sink),
-        Predictor::Neural => {
+    match (predictor, enhanced) {
+        (Predictor::Turbo, true) => decode_turbo::<true>(bytes, geom, max_value, row_sink),
+        (Predictor::Turbo, false) => decode_turbo::<false>(bytes, geom, max_value, row_sink),
+        (Predictor::Neural, true) => {
             let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
-            decode_neural(bytes, geom, models, max_value, row_sink)
+            decode_neural::<true>(bytes, geom, models, max_value, row_sink)
+        }
+        (Predictor::Neural, false) => {
+            let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
+            decode_neural::<false>(bytes, geom, models, max_value, row_sink)
         }
     }
 }
@@ -549,8 +611,21 @@ fn sample_at<S: Sample>(
     }
 }
 
-/// 3-D Turbo predictor: blends 2-D MED with a low-variance 3-D planar/MED
-/// combination `(median3(p_horiz, p_vert, p0) + ((p_horiz + p_vert) >> 1)) >> 1`.
+/// 2-D Turbo predictor: plain MED in legacy mode; noise-reduced NE-blended MED
+/// in enhanced mode (reusing `far.p_vert` so [`TurboFar`] stays 8 bytes).
+#[inline(always)]
+fn turbo_predict_2d<const ENHANCED: bool>(wv: i32, nv: i32, nwv: i32, far: TurboFar) -> i32 {
+    let p_med = median3(wv, nv, wv + nv - nwv);
+    if ENHANCED {
+        let p_ne = median3(wv, nv, (2 * wv + far.p_vert) >> 2);
+        (p_med + p_ne + 1) >> 1
+    } else {
+        p_med
+    }
+}
+
+/// 3-D Turbo predictor: blends fast MED 2-D predictor with a low-variance 3-D
+/// planar/MED combination `(median3(p_horiz, p_vert, p0) + ((p_horiz + p_vert) >> 1)) >> 1`.
 #[inline(always)]
 fn turbo_predict_3d(wv: i32, nv: i32, nwv: i32, p0: i32, pw: i32, far: TurboFar, max_v: i32) -> (i32, u32) {
     let p2d = median3(wv, nv, wv + nv - nwv);
@@ -568,7 +643,7 @@ fn turbo_predict_3d(wv: i32, nv: i32, nwv: i32, p0: i32, pw: i32, far: TurboFar,
 // Turbo (3-D gradient-blended analytical predictor + 4-lane rANS)
 // =========================================================================
 
-fn encode_turbo<S: Sample>(
+fn encode_turbo<S: Sample, const ENHANCED: bool>(
     samples: &[S],
     vol_height: usize,
     vol_width: usize,
@@ -590,7 +665,8 @@ fn encode_turbo<S: Sample>(
     let mut p1 = Plane::try_new(w, h)?;
     let mut trow = TurboRow::default();
     trow.prepare(w)?;
-    let mut acc = BlockAccum::new(num_lanes, (block_slices * h * strip).min(TARGET_BLOCK_SAMPLES / num_lanes + 1024));
+    let mut acc =
+        BlockAccum::<TOKEN_CONTEXTS>::new(num_lanes, (block_slices * h * strip).min(BLOCK_SAMPLES / num_lanes + 1024));
     let max_v = max_value as i32;
 
     let mut z_start = 0usize;
@@ -605,7 +681,7 @@ fn encode_turbo<S: Sample>(
                 if three_d {
                     trow.compute_3d(&cur, &p1, y);
                 } else {
-                    trow.compute_2d(&cur, y);
+                    trow.compute_2d::<ENHANCED>(&cur, y);
                 }
                 let yi = y as isize;
                 {
@@ -629,6 +705,7 @@ fn encode_turbo<S: Sample>(
                 let n_row = cur.row_slice(yi - 1, 0);
                 let nw_row = cur.row_slice(yi - 1, -1);
                 let p_row = p1.row_slice(yi, 0);
+                let pn_row = p1.row_slice(yi - 1, 0);
                 let far = &trow.far;
 
                 let mut west = [0i32; LANES];
@@ -638,8 +715,22 @@ fn encode_turbo<S: Sample>(
                 let bases = [0, strip, 2 * strip, 3 * strip];
                 for l in 0..num_lanes {
                     let x0 = bases[l];
-                    west[l] = i32::from(n_row[x0]);
-                    pw[l] = if three_d { i32::from(p_row[x0]) } else { 0 };
+                    if ENHANCED && l > 0 {
+                        let xm1 = x0 - 1;
+                        let n1 = i32::from(n_row[xm1]);
+                        if three_d {
+                            let p_left = i32::from(p_row[xm1]);
+                            let pn_left = i32::from(pn_row[xm1]);
+                            west[l] = median3(n1, p_left, n1 + p_left - pn_left);
+                            pw[l] = p_left;
+                        } else {
+                            west[l] = n1;
+                            pw[l] = 0;
+                        }
+                    } else {
+                        west[l] = i32::from(n_row[x0]);
+                        pw[l] = if three_d { i32::from(p_row[x0]) } else { 0 };
+                    }
                 }
 
                 macro_rules! enc_2d {
@@ -658,7 +749,7 @@ fn encode_turbo<S: Sample>(
                             } else {
                                 prev_flat[$l] = false;
                                 let nwv = i32::from($nwv);
-                                let pred = median3(wv, nv, wv + nv - nwv);
+                                let pred = turbo_predict_2d::<ENHANCED>(wv, nv, nwv, $f);
                                 let a4 = u32::from($f.d_far) + (wv - nwv).unsigned_abs() + prev_err[$l] + 1;
                                 let (k, ctx) = turbo_plan(a4);
                                 let e = v - pred;
@@ -669,7 +760,7 @@ fn encode_turbo<S: Sample>(
                         } else {
                             prev_flat[$l] = false;
                             let nwv = i32::from($nwv);
-                            let pred = median3(wv, nv, wv + nv - nwv);
+                            let pred = turbo_predict_2d::<ENHANCED>(wv, nv, nwv, $f);
                             let a4 = u32::from($f.d_far) + (wv - nwv).unsigned_abs() + prev_err[$l] + 1;
                             let (k, ctx) = turbo_plan(a4);
                             let e = v - pred;
@@ -777,7 +868,7 @@ fn encode_turbo<S: Sample>(
     Ok(out)
 }
 
-fn decode_turbo(
+fn decode_turbo<const ENHANCED: bool>(
     bytes: &[u8],
     geom: TileGeom,
     max_value: i64,
@@ -799,18 +890,19 @@ fn decode_turbo(
     let (w, h) = (geom.width, geom.height);
     let num_lanes = if w >= MIN_PARALLEL_WIDTH { LANES } else { 1 };
     let strip = if num_lanes == LANES { w / LANES } else { w };
+    let max_contexts = TOKEN_CONTEXTS;
     let max_v = max_value as i32;
 
     let mut cur = Plane::try_new(w, h)?;
     let mut p1 = Plane::try_new(w, h)?;
     let mut trow = TurboRow::default();
     trow.prepare(w)?;
-    let mut bank = TableBank::new();
+    let mut bank = TableBank::<TOKEN_CONTEXTS>::new();
 
     let mut z_start = 0usize;
     while z_start < geom.depth {
         let z_end = (z_start + block_slices).min(geom.depth);
-        let mut blk = BlockStreams::parse(bytes, &mut pos, num_lanes, &mut bank)?;
+        let mut blk = BlockStreams::parse(bytes, &mut pos, num_lanes, max_contexts, &mut bank)?;
         let flat_p0 = blk.flat_p0;
         let tables = &*bank.tables;
         let active_mask = bank.active_mask;
@@ -823,11 +915,12 @@ fn decode_turbo(
                 if three_d {
                     trow.compute_3d(&cur, &p1, y);
                 } else {
-                    trow.compute_2d(&cur, y);
+                    trow.compute_2d::<ENHANCED>(&cur, y);
                 }
                 let yi = y as isize;
                 let (n_row, nw_row, dst_row) = cur.split_north_and_row_mut(y);
                 let p_row = p1.row_slice(yi, 0);
+                let pn_row = p1.row_slice(yi - 1, 0);
                 let far = &trow.far;
 
                 let mut west = [0i32; LANES];
@@ -837,8 +930,22 @@ fn decode_turbo(
                 let bases = [0, strip, 2 * strip, 3 * strip];
                 for l in 0..num_lanes {
                     let x0 = bases[l];
-                    west[l] = i32::from(n_row[x0]);
-                    pw[l] = if three_d { i32::from(p_row[x0]) } else { 0 };
+                    if ENHANCED && l > 0 {
+                        let xm1 = x0 - 1;
+                        let n1 = i32::from(n_row[xm1]);
+                        if three_d {
+                            let p_left = i32::from(p_row[xm1]);
+                            let pn_left = i32::from(pn_row[xm1]);
+                            west[l] = median3(n1, p_left, n1 + p_left - pn_left);
+                            pw[l] = p_left;
+                        } else {
+                            west[l] = n1;
+                            pw[l] = 0;
+                        }
+                    } else {
+                        west[l] = i32::from(n_row[x0]);
+                        pw[l] = if three_d { i32::from(p_row[x0]) } else { 0 };
+                    }
                 }
 
                 macro_rules! dec_2d {
@@ -855,7 +962,7 @@ fn decode_turbo(
                         } else {
                             prev_flat[$l] = false;
                             let nwv = i32::from($nwv);
-                            let pred = median3(wv, nv, wv + nv - nwv);
+                            let pred = turbo_predict_2d::<ENHANCED>(wv, nv, nwv, $f);
                             let a4 = u32::from($f.d_far) + (wv - nwv).unsigned_abs() + prev_err[$l] + 1;
                             let (k, ctx) = turbo_plan(a4);
                             if (active_mask & (1u32 << ctx)) == 0 {
@@ -1034,10 +1141,20 @@ impl NeuralWork {
     }
 }
 
+#[inline(always)]
+fn neural_plan<const ENHANCED: bool>(mu16: i64, log_scale8: i64) -> (i32, u32, usize, bool) {
+    if ENHANCED {
+        neural_plan_enhanced(mu16, log_scale8)
+    } else {
+        let (p, k, c) = neural_plan_legacy(mu16, log_scale8);
+        (p, k, c, false)
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn neural_escaped_pred(
+fn neural_escaped_pred<const ENHANCED: bool>(
     kind: ModelKind,
     model: &Model,
     cur: &Plane,
@@ -1046,18 +1163,18 @@ fn neural_escaped_pred(
     near_vals: [i32; 3],
     max_value: i64,
     work: &mut NeuralWork,
-) -> (i32, u32, usize) {
+) -> (i32, u32, usize, bool) {
     let r = work.ctx.r[x];
     let a4 = work.ctx.a4[x];
     let (inv, log_a4) = pixel_context(kind, cur, prev, (y, x), r, a4, &mut work.single_in);
     model.network().forward(&work.single_in, 1, &mut work.scratch, &mut work.single_out);
     let nr = near(near_vals, r, inv);
     let (mu16, log_scale8) = head(&work.single_out, r, a4, log_a4, nr, model.out_shift(), max_value);
-    neural_plan(mu16, log_scale8)
+    neural_plan::<ENHANCED>(mu16, log_scale8)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_neural<S: Sample>(
+fn encode_neural<S: Sample, const ENHANCED: bool>(
     samples: &[S],
     vol_height: usize,
     vol_width: usize,
@@ -1080,7 +1197,8 @@ fn encode_neural<S: Sample>(
     let mut p1 = Plane::try_new(w, h)?;
     let mut p2 = Plane::try_new(w, h)?;
     let mut work = NeuralWork::default();
-    let mut acc = BlockAccum::new(num_lanes, (block_slices * h * strip).min(TARGET_BLOCK_SAMPLES / num_lanes + 1024));
+    let mut acc =
+        BlockAccum::<MAX_V2_CONTEXTS>::new(num_lanes, (block_slices * h * strip).min(BLOCK_SAMPLES / num_lanes + 1024));
 
     let mut z_start = 0usize;
     while z_start < geom.depth {
@@ -1138,10 +1256,18 @@ fn encode_neural<S: Sample>(
                 let mut prev_flat = [false; LANES];
                 let bases = [0, strip, 2 * strip, 3 * strip];
                 for l in 0..num_lanes {
-                    let n0 = i32::from(n_row[bases[l]]);
-                    west[l] = n0;
-                    ww[l] = n0;
-                    www[l] = n0;
+                    let x0 = bases[l];
+                    if ENHANCED && l > 0 {
+                        // Causal far-context reference estimates for the 3 pixels left of strip l.
+                        west[l] = work.ctx.r[x0 - 1];
+                        ww[l] = work.ctx.r[x0 - 2];
+                        www[l] = work.ctx.r[x0 - 3];
+                    } else {
+                        let n0 = i32::from(n_row[x0]);
+                        west[l] = n0;
+                        ww[l] = n0;
+                        www[l] = n0;
+                    }
                 }
 
                 macro_rules! enc_nn {
@@ -1161,7 +1287,7 @@ fn encode_neural<S: Sample>(
                                 prev_flat[$l] = true;
                             } else {
                                 prev_flat[$l] = false;
-                                let (pred, k, ctx) = if work.row_has_out[x] {
+                                let (pred, k, ctx, flip) = if work.row_has_out[x] {
                                     let r = work.ctx.r[x];
                                     let nr = near([wv, ww[$l], www[$l]], r, work.ctx.inv[x]);
                                     let (mu16, ls8) = head(
@@ -1173,9 +1299,9 @@ fn encode_neural<S: Sample>(
                                         out_shift,
                                         max_value,
                                     );
-                                    neural_plan(mu16, ls8)
+                                    neural_plan::<ENHANCED>(mu16, ls8)
                                 } else {
-                                    neural_escaped_pred(
+                                    neural_escaped_pred::<ENHANCED>(
                                         kind,
                                         model,
                                         &cur,
@@ -1186,21 +1312,16 @@ fn encode_neural<S: Sample>(
                                         &mut work,
                                     )
                                 };
-                                encode_residual(
-                                    &mut acc.ops[$l],
-                                    &mut acc.bits[$l],
-                                    &mut acc.token_counts,
-                                    ctx,
-                                    k,
-                                    v - pred,
-                                );
+                                let e = v - pred;
+                                let ez = if ENHANCED && flip { -e } else { e };
+                                encode_residual(&mut acc.ops[$l], &mut acc.bits[$l], &mut acc.token_counts, ctx, k, ez);
                                 www[$l] = ww[$l];
                                 ww[$l] = wv;
                                 west[$l] = v;
                             }
                         } else {
                             prev_flat[$l] = false;
-                            let (pred, k, ctx) = if work.row_has_out[x] {
+                            let (pred, k, ctx, flip) = if work.row_has_out[x] {
                                 let r = work.ctx.r[x];
                                 let nr = near([wv, ww[$l], www[$l]], r, work.ctx.inv[x]);
                                 let (mu16, ls8) = head(
@@ -1212,9 +1333,9 @@ fn encode_neural<S: Sample>(
                                     out_shift,
                                     max_value,
                                 );
-                                neural_plan(mu16, ls8)
+                                neural_plan::<ENHANCED>(mu16, ls8)
                             } else {
-                                neural_escaped_pred(
+                                neural_escaped_pred::<ENHANCED>(
                                     kind,
                                     model,
                                     &cur,
@@ -1225,14 +1346,9 @@ fn encode_neural<S: Sample>(
                                     &mut work,
                                 )
                             };
-                            encode_residual(
-                                &mut acc.ops[$l],
-                                &mut acc.bits[$l],
-                                &mut acc.token_counts,
-                                ctx,
-                                k,
-                                v - pred,
-                            );
+                            let e = v - pred;
+                            let ez = if ENHANCED && flip { -e } else { e };
+                            encode_residual(&mut acc.ops[$l], &mut acc.bits[$l], &mut acc.token_counts, ctx, k, ez);
                             www[$l] = ww[$l];
                             ww[$l] = wv;
                             west[$l] = v;
@@ -1267,7 +1383,7 @@ fn encode_neural<S: Sample>(
     Ok(out)
 }
 
-fn decode_neural(
+fn decode_neural<const ENHANCED: bool>(
     bytes: &[u8],
     geom: TileGeom,
     models: &ModelSet,
@@ -1290,18 +1406,19 @@ fn decode_neural(
     let (w, h) = (geom.width, geom.height);
     let num_lanes = if w >= MIN_PARALLEL_WIDTH { LANES } else { 1 };
     let strip = if num_lanes == LANES { w / LANES } else { w };
+    let max_contexts = if ENHANCED { MAX_V2_CONTEXTS } else { TOKEN_CONTEXTS };
     let max_v = max_value as i32;
 
     let mut cur = Plane::try_new(w, h)?;
     let mut p1 = Plane::try_new(w, h)?;
     let mut p2 = Plane::try_new(w, h)?;
     let mut work = NeuralWork::default();
-    let mut bank = TableBank::new();
+    let mut bank = TableBank::<MAX_V2_CONTEXTS>::new();
 
     let mut z_start = 0usize;
     while z_start < geom.depth {
         let z_end = (z_start + block_slices).min(geom.depth);
-        let mut blk = BlockStreams::parse(bytes, &mut pos, num_lanes, &mut bank)?;
+        let mut blk = BlockStreams::parse(bytes, &mut pos, num_lanes, max_contexts, &mut bank)?;
         let flat_p0 = blk.flat_p0;
         let tables = &*bank.tables;
         let active_mask = bank.active_mask;
@@ -1341,10 +1458,17 @@ fn decode_neural(
                 {
                     let n_row = cur.row_slice(yi - 1, 0);
                     for l in 0..num_lanes {
-                        let n0 = i32::from(n_row[bases[l]]);
-                        west[l] = n0;
-                        ww[l] = n0;
-                        www[l] = n0;
+                        let x0 = bases[l];
+                        if ENHANCED && l > 0 {
+                            west[l] = work.ctx.r[x0 - 1];
+                            ww[l] = work.ctx.r[x0 - 2];
+                            www[l] = work.ctx.r[x0 - 3];
+                        } else {
+                            let n0 = i32::from(n_row[x0]);
+                            west[l] = n0;
+                            ww[l] = n0;
+                            www[l] = n0;
+                        }
                     }
                 }
 
@@ -1364,7 +1488,7 @@ fn decode_neural(
                             wv
                         } else {
                             prev_flat[$l] = false;
-                            let (pred, k, ctx) = if work.row_has_out[x] {
+                            let (pred, k, ctx, flip) = if work.row_has_out[x] {
                                 let r = work.ctx.r[x];
                                 let nr = near([wv, ww[$l], www[$l]], r, work.ctx.inv[x]);
                                 let (mu16, ls8) = head(
@@ -1376,9 +1500,9 @@ fn decode_neural(
                                     out_shift,
                                     max_value,
                                 );
-                                neural_plan(mu16, ls8)
+                                neural_plan::<ENHANCED>(mu16, ls8)
                             } else {
-                                neural_escaped_pred(
+                                neural_escaped_pred::<ENHANCED>(
                                     kind,
                                     model,
                                     &cur,
@@ -1392,7 +1516,8 @@ fn decode_neural(
                             if (active_mask & (1u32 << ctx)) == 0 {
                                 return Err(Error::Corrupt("TMZ2 referenced missing token table"));
                             }
-                            let e = decode_residual($rans, $bits, &tables[ctx], k)?;
+                            let ez = decode_residual($rans, $bits, &tables[ctx], k)?;
+                            let e = if ENHANCED && flip { -ez } else { ez };
                             let val = pred + e;
                             if val < 0 || val > max_v {
                                 return Err(Error::Corrupt("decoded sample outside the value range"));

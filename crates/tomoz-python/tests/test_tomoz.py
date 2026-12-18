@@ -50,25 +50,28 @@ def test_profiles():
     v = (np.arange(4 * 24 * 24) % 4096).astype(np.uint16).reshape(4, 24, 24)
     seen = set()
     for profile in ("fast", "balanced", "max"):
+        # Default container version is TMZ2 (v2) across all profiles.
         data = tomoz.encode(v, profile=profile)
         info = tomoz.info(data)
-        assert info["version"] == 1
+        assert info["version"] == 2
+        assert info["predictor"] == "neural"
         assert info["channels"] == 1
         seen.add((info["model_2d"], info["model_3d"]))
         assert np.array_equal(tomoz.decode(data), v)
         assert tomoz.builtin_models(profile=profile)["3d"] == tomoz.builtin_models(profile)["3d"]
+        # Explicit legacy TMZ1 opt-in stays supported and bit-exact.
+        v1 = tomoz.encode(v, profile=profile, version=1)
+        info_v1 = tomoz.info(v1)
+        assert info_v1["version"] == 1
+        assert info_v1["predictor"] == "neural"
+        assert np.array_equal(tomoz.decode(v1), v)
     assert len(seen) == 3
-    # TMZ2 turbo and neural v2
+    # TMZ2 turbo
     turbo = tomoz.encode(v, profile="turbo")
     tinfo = tomoz.info(turbo)
     assert tinfo["version"] == 2
     assert tinfo["predictor"] == "turbo"
     assert np.array_equal(tomoz.decode(turbo), v)
-    v2_fast = tomoz.encode(v, profile="fast", version=2)
-    finfo = tomoz.info(v2_fast)
-    assert finfo["version"] == 2
-    assert finfo["predictor"] == "neural"
-    assert np.array_equal(tomoz.decode(v2_fast), v)
     with pytest.raises(ValueError):
         tomoz.encode(v, profile="invalid")
 

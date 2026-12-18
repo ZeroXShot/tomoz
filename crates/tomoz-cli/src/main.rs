@@ -16,7 +16,10 @@ struct Cli {
     /// Built-in predictor profile (turbo, fast, balanced, max).
     #[arg(long, global = true, value_name = "PROFILE")]
     profile: Option<String>,
-    /// Use the TMZ2 (v2) 4-way rANS container format (automatic for --profile turbo and RGB).
+    /// Use the legacy TMZ1 (v1) container format (grayscale neural profiles only).
+    #[arg(long, global = true, conflicts_with = "v2")]
+    v1: bool,
+    /// Use the TMZ2 (v2) 4-way rANS container format (default since 0.5).
     #[arg(long, global = true)]
     v2: bool,
     /// Model files (TZM1): each replaces the profile's model of the same kind
@@ -160,16 +163,19 @@ fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(Profile, ModelSet
     Ok((profile, set, registry))
 }
 
-fn encode_options_for(profile: Profile, set: ModelSet, explicit_model: bool, v2: bool) -> EncodeOptions {
+fn encode_options_for(profile: Profile, set: ModelSet, explicit_model: bool, v1: bool) -> Result<EncodeOptions> {
+    if v1 && profile.is_turbo() && !explicit_model {
+        bail!("--v1 cannot be used with --profile turbo (Turbo requires TMZ2)");
+    }
     let mut opts = if profile.is_turbo() && !explicit_model {
         EncodeOptions::with_profile(Profile::Turbo)
     } else {
         EncodeOptions::with_models(set)
     };
-    if v2 {
-        opts.version = FormatVersion::V2;
+    if v1 {
+        opts.version = FormatVersion::V1;
     }
-    opts
+    Ok(opts)
 }
 
 /// Reads a volume and the metadata that restores its original file, streaming
@@ -229,7 +235,7 @@ fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let explicit_models = cli.profile.is_some() || !cli.model.is_empty();
     let (profile, set, registry) = models(cli.profile.as_deref(), &cli.model)?;
-    let base_encode = encode_options_for(profile, set.clone(), !cli.model.is_empty(), cli.v2);
+    let base_encode = encode_options_for(profile, set.clone(), !cli.model.is_empty(), cli.v1)?;
     // Files named on the command line are trusted like the user's own: the
     // limit is that of Tomoz 0.1 and 0.2, which therefore decodes every
     // container they wrote.

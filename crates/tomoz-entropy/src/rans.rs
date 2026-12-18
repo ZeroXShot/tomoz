@@ -5,7 +5,7 @@
 //!
 //! * **Division-free encode and decode:** the encoder uses exact 64-bit
 //!   precomputed reciprocals (`umulh` on AArch64, `mul` on x86-64); the
-//!   decoder uses a 4 KiB L1-resident table with precomputed slot biases.
+//!   decoder uses a 4 KiB single-load table with precomputed slot biases.
 //! * **Single-step renormalization:** state stays in `[2^16, 2^32)`, so every
 //!   symbol emits or consumes at most one 16-bit little-endian word.
 //! * **100% deterministic integer arithmetic:** zero floating-point, zero
@@ -56,7 +56,7 @@ pub struct RansTable<const N: usize> {
     pub start: [u16; N],
     /// Frequency of each symbol (`0..=1024`; sum equals `1024`).
     pub freq: [u16; N],
-    /// Decoder LUT: `(freq << 16) | ((slot - start) << 4) | sym`.
+    /// Single-load decoder LUT: `(freq << 16) | ((slot - start) << 4) | sym`.
     lut: [u32; RANS_PROB_SCALE as usize],
 }
 
@@ -68,8 +68,26 @@ impl<const N: usize> RansTable<N> {
         Self { start: [0; N], freq: [0; N], lut: [0; RANS_PROB_SCALE as usize] }
     }
 
+    /// Rebuilds only the encoder fields (`start`, `freq`) in place from
+    /// normalized frequencies summing to [`RANS_PROB_SCALE`], skipping the
+    /// 4 KiB decoder LUT fill.
+    #[must_use]
+    pub fn fill_encode_freqs(&mut self, freq: [u16; N]) -> bool {
+        let mut sum = 0u32;
+        for (i, &fi) in freq.iter().enumerate() {
+            let f = u32::from(fi);
+            if sum + f > RANS_PROB_SCALE {
+                return false;
+            }
+            self.start[i] = sum as u16;
+            self.freq[i] = fi;
+            sum += f;
+        }
+        sum == RANS_PROB_SCALE
+    }
+
     /// Rebuilds this table in place from normalized frequencies summing to
-    /// [`RANS_PROB_SCALE`], avoiding re-allocating or copying the 4 KiB LUT.
+    /// [`RANS_PROB_SCALE`], populating both encoder arrays and the 4 KiB decoder LUT.
     #[must_use]
     pub fn fill_from_freqs(&mut self, freq: [u16; N]) -> bool {
         let mut sum = 0u32;
@@ -301,15 +319,44 @@ impl RansEncoder {
         }
     }
 
-    /// Flushes the final 32-bit state and reverses the word stream into
-    /// forward decoding byte order (`[state: u32 LE][words in decode order]`).
+    /// Resets the encoder to [`RANS_L`] while retaining its word buffer capacity.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.state = RANS_L;
+        self.words.clear();
+    }
+
+    /// Exact byte length emitted by [`Self::append_to`] / [`Self::finish`].
     #[must_use]
-    pub fn finish(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.words.len() * 2);
+    pub fn encoded_len(&self) -> usize {
+        4 + self.words.len() * 2
+    }
+
+    /// Appends the final 32-bit state and reversed word stream directly into
+    /// `out` (`[state: u32 LE][words in decode order]`) without an intermediate
+    /// buffer.
+    pub fn append_to(&self, out: &mut Vec<u8>) {
+        out.reserve(self.encoded_len());
         out.extend_from_slice(&self.state.to_le_bytes());
         for &w in self.words.iter().rev() {
             out.extend_from_slice(&w.to_le_bytes());
         }
+    }
+
+    /// Flushes the final 32-bit state and reversed word stream into `out`
+    /// (`[state: u32 LE][words in decode order]`), clearing `out` first so the
+    /// caller can reuse both buffers across blocks.
+    pub fn finish_into(&mut self, out: &mut Vec<u8>) {
+        out.clear();
+        self.append_to(out);
+    }
+
+    /// Flushes the final 32-bit state and reverses the word stream into
+    /// forward decoding byte order (`[state: u32 LE][words in decode order]`).
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.words.len() * 2);
+        self.finish_into(&mut out);
         out
     }
 }

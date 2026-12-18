@@ -8,7 +8,7 @@ import numpy as np
 import tomoz
 
 volume = np.load("ct.npy")            # (slices, rows, columns), int16/uint16/uint8/int8
-data = tomoz.encode(volume)           # profile="balanced" (default), "fast", or "max"
+data = tomoz.encode(volume)           # profile="balanced" (default), "turbo", "fast", or "max" (TMZ2)
 assert np.array_equal(tomoz.decode(data), volume)
 slab = tomoz.decode_slices(data, 40, 42)
 print(tomoz.info(data)["bits_per_sample"])

@@ -257,11 +257,11 @@ fn encode(kind: ModelKind, name: &str, out_shift: u8, network: &Network, priors:
 
 /// Built-in predictor profiles trading speed against compression ratio.
 ///
-/// The neural profiles (`Fast`, `Balanced`, `Max`) write standard version-1
-/// `.tmz` containers by default (or `TMZ2` when `FormatVersion::V2` is
-/// requested). `Turbo` writes `TMZ2` containers using a 3-D gradient-blended
-/// analytical predictor paired with 4-way interleaved rANS for maximum CPU
-/// throughput.
+/// Every profile writes `TMZ2` (version 2) containers by default since Tomoz
+/// 0.5; the neural profiles (`Fast`, `Balanced`, `Max`) also support legacy
+/// `TMZ1` output when `FormatVersion::V1` is explicitly requested. `Turbo`
+/// uses an analytical 3-D gradient-blended predictor paired with 4-way
+/// interleaved rANS for maximum CPU throughput.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Analytical 3-D gradient-blended predictor + 4-way rANS (`TMZ2`):

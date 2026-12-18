@@ -2,16 +2,16 @@
 //!
 //! Tomoz supports two container versions under the same `.tmz` magic:
 //!
-//! * **`TMZ1` (version 1, default for grayscale neural profiles):** codes each
-//!   sample with a small integer neural network (`fast`, `balanced` or `max`)
-//!   and an adaptive byte-oriented range coder. Containers are bit-identical
-//!   across platforms and compatible with Tomoz 0.1–0.3.5.
-//! * **`TMZ2` (version 2):** pairs 4-strip column-parallel prediction with
-//!   4-way interleaved static-histogram rANS and 64-bit raw bypass buffers for
-//!   high CPU throughput (`Predictor::Turbo` analytical 3-D predictor at
-//!   150–400 MB/s on 4 cores, or `Predictor::Neural` accelerating the shipped
-//!   TZ1 models), and adds native lossless 3-channel RGB support via the
-//!   reversible `YCoCg-R` lifting transform.
+//! * **`TMZ2` (version 2, default since 0.5):** pairs 4-strip column-parallel
+//!   prediction with 4-way interleaved static-histogram rANS and 64-bit raw
+//!   bypass buffers across every built-in profile (`turbo`, `fast`, `balanced`,
+//!   `max`), improving both compression ratio and CPU/WebAssembly throughput,
+//!   and adds native lossless 3-channel RGB support via reversible `YCoCg-R`
+//!   lifting.
+//! * **`TMZ1` (version 1, legacy opt-in via [`FormatVersion::V1`]):** codes
+//!   grayscale volumes with a small integer neural network (`fast`, `balanced`
+//!   or `max`) and an adaptive byte-oriented range coder. Containers are
+//!   bit-identical to Tomoz 0.1–0.4 and always decode transparently.
 //!
 //! Volumes are cut into tiles (a slab of consecutive slices × a stripe of
 //! rows) coded independently, which allows parallel coding and decoding a
@@ -114,15 +114,16 @@ pub struct EncodeOptions {
     pub packing: bool,
     /// Worker threads (`None`: one per core; `Some(1)`: the calling thread).
     pub threads: Option<usize>,
-    /// Container format version (`V1` by default for neural grayscale;
-    /// automatically upgraded to `V2` for `Predictor::Turbo` or RGB volumes).
+    /// Container format version (`V2` by default since 0.5; `V1` selects legacy
+    /// `TMZ1` for grayscale neural profiles, automatically upgraded to `V2` for
+    /// `Predictor::Turbo` or RGB volumes).
     pub version: FormatVersion,
     /// Predictor family (`Neural` or `Turbo`).
     pub predictor: Predictor,
 }
 
 impl EncodeOptions {
-    /// Default tiling (32 slices × 512 rows) with the given models (`TMZ1`).
+    /// Default tiling (32 slices × 512 rows) with the given models (`TMZ2`).
     #[must_use]
     pub fn with_models(models: ModelSet) -> Self {
         Self {
@@ -131,15 +132,16 @@ impl EncodeOptions {
             stripe: 512,
             packing: true,
             threads: None,
-            version: FormatVersion::V1,
+            version: FormatVersion::V2,
             predictor: Predictor::Neural,
         }
     }
 
     /// Default tiling (32 slices × 512 rows) with a built-in predictor [`Profile`].
     ///
-    /// [`Profile::Turbo`] selects `TMZ2` with [`Predictor::Turbo`]; the neural
-    /// profiles (`Fast`, `Balanced`, `Max`) select `TMZ1` by default.
+    /// Every built-in profile (`Turbo`, `Fast`, `Balanced`, `Max`) writes
+    /// `TMZ2` by default; set `version: FormatVersion::V1` on a neural profile
+    /// when legacy `TMZ1` output is needed.
     #[must_use]
     pub fn with_profile(profile: Profile) -> Self {
         if profile.is_turbo() {
@@ -465,6 +467,7 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
                     options.predictor,
                     models_opt,
                     max_value,
+                    true,
                 )?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
@@ -479,6 +482,7 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
                     options.predictor,
                     models_opt,
                     max_value,
+                    true,
                 )?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
@@ -500,6 +504,7 @@ pub fn encode_with_metadata(volume: &Volume, metadata: &[u8], options: &EncodeOp
         channels: 1,
         predictor: if version == FormatVersion::V1 { Predictor::Neural } else { options.predictor },
         color_transform: ColorTransform::None,
+        enhanced_v2: version == FormatVersion::V2,
         bits: volume.bits(),
         signed: volume.signed(),
         offset: mapping.offset,
@@ -557,13 +562,33 @@ fn encode_rgb(
         let max_value = i64::from(mapping.max_mapped);
         match &planes[ch] {
             Storage::Unsigned(s) => {
-                let stream =
-                    tile_v2::encode(s, h, w, geom, mapping.offset, rank, options.predictor, models_opt, max_value)?;
+                let stream = tile_v2::encode(
+                    s,
+                    h,
+                    w,
+                    geom,
+                    mapping.offset,
+                    rank,
+                    options.predictor,
+                    models_opt,
+                    max_value,
+                    true,
+                )?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
             Storage::Signed(s) => {
-                let stream =
-                    tile_v2::encode(s, h, w, geom, mapping.offset, rank, options.predictor, models_opt, max_value)?;
+                let stream = tile_v2::encode(
+                    s,
+                    h,
+                    w,
+                    geom,
+                    mapping.offset,
+                    rank,
+                    options.predictor,
+                    models_opt,
+                    max_value,
+                    true,
+                )?;
                 Ok((stream, crc_of_tile_samples(s, h, w, geom)))
             }
         }
@@ -596,6 +621,7 @@ fn encode_rgb(
         channels: 3,
         predictor: options.predictor,
         color_transform,
+        enhanced_v2: true,
         bits: volume.bits(),
         signed: false,
         offset: mappings[0].offset,
@@ -737,7 +763,15 @@ impl Prepared<'_> {
             let models = self.models.as_ref().ok_or(Error::Corrupt("missing models for TMZ1 tile"))?;
             tile::decode_rows_with(stream, geom, models, max_value, row_sink)
         } else {
-            tile_v2::decode_rows_with(stream, geom, self.header.predictor, self.models.as_ref(), max_value, row_sink)
+            tile_v2::decode_rows_with(
+                stream,
+                geom,
+                self.header.predictor,
+                self.models.as_ref(),
+                max_value,
+                self.header.enhanced_v2,
+                row_sink,
+            )
         }
     }
 
@@ -1176,5 +1210,123 @@ impl ModelSet {
             Model::new(kind, name, 12, &net, &Priors::default()).expect("valid untrained model")
         };
         Self { two_d: make(ModelKind::TwoD, "untrained-2d"), three_d: make(ModelKind::ThreeD, "untrained-3d") }
+    }
+}
+
+#[cfg(test)]
+mod legacy_v2_tests {
+    use super::*;
+
+    /// Encodes a legacy v0.4.0 `TMZ2` (`enhanced_v2 = false`, header byte 23 bit 2 = 0)
+    /// container to guarantee permanent backward-compatible decoding.
+    fn encode_legacy_tmz2_grayscale(volume: &Volume, options: &EncodeOptions) -> Vec<u8> {
+        let (d, h, w) = (volume.depth(), volume.height(), volume.width());
+        let layout = tiles(d, h, usize::from(options.slab), usize::from(options.stripe));
+        let mapping = Mapping::analyze_storage(volume.storage(), options.packing);
+        let rank = mapping.rank_table();
+        let max_value = i64::from(mapping.max_mapped);
+        let models_opt = (options.predictor == Predictor::Neural).then_some(&options.models);
+        let (model_2d, model_3d) = if options.predictor == Predictor::Turbo {
+            (ModelId([0; 16]), ModelId([0; 16]))
+        } else {
+            (options.models.two_d.id(), options.models.three_d.id())
+        };
+        let mut streams = Vec::with_capacity(layout.len());
+        let mut entries = Vec::with_capacity(layout.len());
+        let mut offset = 0u64;
+        for &(z0, y0, depth, height) in &layout {
+            let geom = TileGeom { z0, y0, depth, height, width: w };
+            let (stream, samples_crc) = match volume.storage() {
+                Storage::Unsigned(s) => (
+                    tile_v2::encode(
+                        s,
+                        h,
+                        w,
+                        geom,
+                        mapping.offset,
+                        rank.as_deref(),
+                        options.predictor,
+                        models_opt,
+                        max_value,
+                        false,
+                    )
+                    .expect("legacy v2 encode"),
+                    crc_of_tile_samples(s, h, w, geom),
+                ),
+                Storage::Signed(s) => (
+                    tile_v2::encode(
+                        s,
+                        h,
+                        w,
+                        geom,
+                        mapping.offset,
+                        rank.as_deref(),
+                        options.predictor,
+                        models_opt,
+                        max_value,
+                        false,
+                    )
+                    .expect("legacy v2 encode"),
+                    crc_of_tile_samples(s, h, w, geom),
+                ),
+            };
+            entries.push(TileEntry {
+                offset,
+                length: stream.len() as u32,
+                stream_crc: crc32c::crc32c(&stream),
+                samples_crc,
+            });
+            offset += stream.len() as u64;
+            streams.push(stream);
+        }
+        let header = Header {
+            version: VERSION_V2,
+            depth: d as u32,
+            height: h as u32,
+            width: w as u32,
+            channels: 1,
+            predictor: options.predictor,
+            color_transform: ColorTransform::None,
+            enhanced_v2: false,
+            bits: volume.bits(),
+            signed: volume.signed(),
+            offset: mapping.offset,
+            max_mapped: mapping.max_mapped,
+            slab: options.slab,
+            stripe: options.stripe,
+            model_2d,
+            model_3d,
+            sha256: volume.sha256(),
+            packing: mapping.encode_table(),
+            extra_planes: Vec::new(),
+            metadata: Vec::new(),
+            tiles: entries,
+            header_len: 0,
+        };
+        let mut out = header.write();
+        for s in streams {
+            out.extend_from_slice(&s);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_legacy_v04_tmz2_turbo_and_neural() {
+        let samples: Vec<i32> = (0..5 * 24 * 40).map(|i| ((i * 53 + (i / 40) * 19) % 1000) - 500).collect();
+        let vol = Volume::new(5, 24, 40, 12, true, samples).expect("valid volume");
+        let registry = ModelSet::builtin_registry();
+        for profile in [Profile::Turbo, Profile::Fast, Profile::Balanced] {
+            let opts = EncodeOptions { slab: 2, stripe: 16, ..EncodeOptions::with_profile(profile) };
+            let legacy = encode_legacy_tmz2_grayscale(&vol, &opts);
+            let h = inspect(&legacy).expect("inspect legacy TMZ2");
+            assert_eq!(h.version, 2);
+            assert!(!h.enhanced_v2);
+            assert_eq!(legacy[23] & container::MODE_ENHANCED_V2, 0);
+            let dec = decode(&legacy, &DecodeOptions::with_registry(&registry)).expect("decode legacy TMZ2");
+            assert_eq!(dec, vol, "legacy v0.4 TMZ2 roundtrip failed for {profile}");
+            let sub =
+                decode_slices(&legacy, &DecodeOptions::with_registry(&registry), 1..4).expect("decode_slices legacy");
+            assert_eq!(sub, vol.slice_range(1..4).expect("slice_range"));
+        }
     }
 }

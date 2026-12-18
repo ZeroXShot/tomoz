@@ -55,15 +55,36 @@ impl BitWriter {
         }
     }
 
+    /// Clears buffered bits and bytes while retaining allocated capacity.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.buf = 0;
+        self.bits = 0;
+        self.out.clear();
+    }
+
     /// Flushes any remaining partial byte (zero-padded) and returns the bytes.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
+        self.flush_tail();
+        self.out
+    }
+
+    /// Flushes any remaining partial byte into the internal buffer and returns
+    /// the completed slice, allowing the writer to be reused via [`Self::reset`].
+    #[inline]
+    pub fn finish_slice(&mut self) -> &[u8] {
+        self.flush_tail();
+        &self.out
+    }
+
+    #[inline]
+    fn flush_tail(&mut self) {
         while self.bits > 0 {
             self.out.push(self.buf as u8);
             self.buf >>= 8;
             self.bits = self.bits.saturating_sub(8);
         }
-        self.out
     }
 }
 

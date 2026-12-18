@@ -14,7 +14,7 @@
 
 use sha2::{Digest, Sha256};
 use tomoz_codec::{
-    DecodeOptions, EncodeOptions, ModelSet, Profile, Volume, decode, decode_slices, encode, value_range,
+    DecodeOptions, EncodeOptions, FormatVersion, ModelSet, Profile, Volume, decode, decode_slices, encode, value_range,
 };
 
 const CASES: &str = "tests/conformance/cases.json";
@@ -87,6 +87,11 @@ fn containers_are_identical_everywhere() {
         let n = |k: &str| case[k].as_u64().unwrap_or_else(|| panic!("{k}"));
         let name = case["name"].as_str().unwrap().to_owned();
         let profile: Profile = case["profile"].as_str().unwrap_or("balanced").parse().unwrap();
+        let version = match case["version"].as_u64().unwrap_or(1) {
+            1 => FormatVersion::V1,
+            2 => FormatVersion::V2,
+            v => panic!("{name}: unsupported conformance version {v}"),
+        };
         let models = ModelSet::for_profile(profile);
         let volume = phantom(
             n("depth") as usize,
@@ -98,11 +103,16 @@ fn containers_are_identical_everywhere() {
             n("noise") as i64,
             n("step") as i64,
         );
+        let base = if profile.is_turbo() {
+            EncodeOptions::with_profile(Profile::Turbo)
+        } else {
+            EncodeOptions { version, ..EncodeOptions::with_models(models.clone()) }
+        };
         let options = EncodeOptions {
             slab: n("slab") as u16,
             stripe: n("stripe") as u16,
             packing: case["packing"].as_bool().unwrap(),
-            ..EncodeOptions::with_models(models.clone())
+            ..base
         };
         let samples_sha = hex(&Sha256::digest(sample_bytes(&volume)));
         assert_eq!(samples_sha, hex(&volume.sha256()), "{name}: Volume::sha256 is the SHA-256 of 16-bit LE samples");

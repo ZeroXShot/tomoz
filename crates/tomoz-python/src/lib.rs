@@ -184,7 +184,8 @@ fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
 /// `bits` declares the significant bits (default: the width of the dtype);
 /// `metadata` is stored verbatim in the container; `profile` selects a
 /// built-in predictor (`"turbo"`, `"fast"`, `"balanced"` or `"max"`);
-/// `version` selects `1` (`TMZ1`) or `2` (`TMZ2`, automatic for `"turbo"` and RGB).
+/// `version` selects `2` (`TMZ2`, default since 0.5) or `1` (legacy `TMZ1`,
+/// grayscale neural profiles only).
 #[pyfunction]
 #[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, profile="balanced", models=None, threads=None, version=None, rgb=false))]
 #[allow(clippy::too_many_arguments)]

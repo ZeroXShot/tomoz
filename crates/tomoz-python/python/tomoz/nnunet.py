@@ -519,7 +519,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=("turbo", "fast", "balanced", "max"),
         help="built-in predictor profile (default: balanced)",
     )
-    p_conv.add_argument("--v2", action="store_true", help="write TMZ2 (4-way rANS) containers")
+    ver_grp = p_conv.add_mutually_exclusive_group()
+    ver_grp.add_argument(
+        "--v1",
+        action="store_true",
+        help="write legacy TMZ1 containers (neural grayscale only)",
+    )
+    ver_grp.add_argument("--v2", action="store_true", help="write TMZ2 containers (default since 0.5)")
     p_conv.add_argument("--threads", type=int, default=None, help="worker threads")
     p_conv.add_argument("--no-verify", action="store_true", help="skip round-trip verification")
     p_conv.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty destination")
@@ -565,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                 stripe=args.stripe,
                 profile=args.profile,
                 threads=args.threads,
-                version=2 if args.v2 else None,
+                version=1 if args.v1 else (2 if args.v2 else None),
                 overwrite=args.overwrite,
             )
         except UnsupportedDatasetError as e:

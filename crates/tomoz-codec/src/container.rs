@@ -12,7 +12,7 @@
 //!     21     1  signed (0 or 1)
 //!     22     1  v1: reserved (0); v2: channels (1 = grayscale, 3 = RGB)
 //!     23     1  v1: reserved (0); v2: coding_mode (bit 0: 0=neural/1=turbo,
-//!               bit 1: 0=none/1=YCoCg-R)
+//!               bit 1: 0=none/1=YCoCg-R, bit 2: 0=v0.4/1=v0.5 enhanced)
 //!     24     4  offset (i32): value of mapped zero (plane 0)
 //!     28     4  largest mapped value (plane 0)
 //!     32     2  slab depth (slices per tile)
@@ -50,17 +50,19 @@ const FIXED: usize = 44;
 const FLAG_PACKED: u16 = 1;
 const FLAG_METADATA: u16 = 2;
 const KNOWN_FLAGS: u16 = FLAG_PACKED | FLAG_METADATA;
+/// `TMZ2` `coding_mode` bit 2: v0.5 enhanced entropy/prediction coding.
+pub(crate) const MODE_ENHANCED_V2: u8 = 0x04;
 
 /// Container format version.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FormatVersion {
-    /// `TMZ1` (version 1): adaptive range coder, 100 % compatible with
-    /// Tomoz 0.1–0.3.5.
-    #[default]
+    /// `TMZ1` (version 1): legacy adaptive range coder, 100 % compatible with
+    /// Tomoz 0.1–0.4 for grayscale neural profiles.
     V1,
-    /// `TMZ2` (version 2): 4-way interleaved rANS + 64-bit raw bypass +
-    /// 4-strip column parallelism, supporting both neural and analytical
-    /// `Turbo` predictors and lossless RGB (`YCoCg-R`).
+    /// `TMZ2` (version 2, default since 0.5): 4-way interleaved rANS + 64-bit
+    /// raw bypass + 4-strip column parallelism, supporting both neural and
+    /// analytical `Turbo` predictors and lossless RGB (`YCoCg-R`).
+    #[default]
     V2,
 }
 
@@ -121,6 +123,8 @@ pub struct Header {
     pub predictor: Predictor,
     /// Reversible color transform applied to 3-channel RGB volumes.
     pub color_transform: ColorTransform,
+    /// Whether this `TMZ2` container uses the v0.5 enhanced coding mode (`coding_mode` bit 2).
+    pub(crate) enhanced_v2: bool,
     /// Bits per sample.
     pub bits: u8,
     /// Whether samples are signed.
@@ -207,7 +211,9 @@ impl Header {
         let (b22, b23) = if self.version == VERSION_V1 {
             (0u8, 0u8)
         } else {
-            let mode = self.predictor.code() | (self.color_transform.code() << 1);
+            let mode = self.predictor.code()
+                | (self.color_transform.code() << 1)
+                | if self.enhanced_v2 { MODE_ENHANCED_V2 } else { 0 };
             (self.channels, mode)
         };
         out.extend_from_slice(&[self.bits, u8::from(self.signed), b22, b23]);
@@ -270,20 +276,21 @@ impl Header {
         };
         let b22 = r.u8()?;
         let b23 = r.u8()?;
-        let (channels, predictor, color_transform) = if version == VERSION_V1 {
+        let (channels, predictor, color_transform, enhanced_v2) = if version == VERSION_V1 {
             if b22 != 0 || b23 != 0 {
                 return Err(Error::Corrupt("reserved header field"));
             }
-            (1u8, Predictor::Neural, ColorTransform::None)
+            (1u8, Predictor::Neural, ColorTransform::None, false)
         } else {
             if b22 != 1 && b22 != 3 {
                 return Err(Error::Corrupt("channel count"));
             }
-            if b23 & !0x03 != 0 {
+            if b23 & !(0x03 | MODE_ENHANCED_V2) != 0 {
                 return Err(Error::Unsupported(format!("TMZ2 coding mode {b23:#04x}")));
             }
             let pred = Predictor::from_code(b23 & 1).ok_or(Error::Corrupt("predictor mode"))?;
             let ct = ColorTransform::from_code((b23 >> 1) & 1).ok_or(Error::Corrupt("color transform"))?;
+            let enhanced = (b23 & MODE_ENHANCED_V2) != 0;
             if b22 == 1 && ct != ColorTransform::None {
                 return Err(Error::Corrupt("color transform on grayscale volume"));
             }
@@ -293,7 +300,7 @@ impl Header {
             if ct == ColorTransform::YCoCgR && bits > 15 {
                 return Err(Error::Corrupt("YCoCg-R requires bits <= 15"));
             }
-            (b22, pred, ct)
+            (b22, pred, ct, enhanced)
         };
         let offset = r.i32()?;
         let max_mapped = r.i32()?;
@@ -385,6 +392,7 @@ impl Header {
             channels,
             predictor,
             color_transform,
+            enhanced_v2,
             bits,
             signed,
             offset,
