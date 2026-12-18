@@ -43,35 +43,38 @@ series, 95 % bootstrap interval):
 
 | | CT · 12 series | MR · 9 | PET · 6 | 2-D · 10 | Encode / Decode (1T · 4T) |
 |---|---|---|---|---|---|
-| **Tomoz `max`** *(TMZ1)* | **4.12** | **5.01** | **3.21** | **4.76** | 10.5 / 10.6 · 26.1 / 27.4 MB/s |
-| **Tomoz `balanced`** *(TMZ1, default)* | **4.17** | **5.05** | **3.22** | 4.77 | 17.0 / 17.2 · 41.0 / 44.6 MB/s |
-| **Tomoz `balanced`** *(TMZ2)* | **4.15** | **5.05** | 3.23 | **4.76** | 19.0 / 20.8 · 44.4 / 53.7 MB/s |
-| **Tomoz `fast`** *(TMZ2)* | 4.29 | 5.15 | 3.30 | 4.80 | 29.3 / 34.2 · 67.2 / 87.3 MB/s |
-| **Tomoz `turbo`** *(TMZ2)* | 4.41 | 5.31 | 3.40 | 4.88 | **64.1 / 90.5 · 123 / 208 MB/s** |
-| JPEG-XL, effort 7 | 4.37 · −4.6 % (`max` −5.6 %) | 5.20 · −3.5 % (−4.3 %) | 3.60 · −10.8 % (−11.4 %) | 4.79 | 3.4 / 25.7 MB/s (1T) |
-| JPEG-LS | 4.59 · −9.4 % (`turbo` −3.9 %) | 5.60 · −11.5 % (−5.2 %) | 4.07 · −23.2 % (−16.5 %) | 4.83 | 136 / 162 MB/s (1T) |
-| JPEG 2000 (reversible) | 4.74 · −12.1 % (−13.1 %) | 5.64 · −11.8 % (−12.6 %) | 4.21 · −25.0 % (−25.5 %) | 4.88 | 22.3 / 25.2 MB/s (1T) |
-| HTJ2K | 5.06 · −17.9 % (−18.8 %) | 5.93 · −16.2 % (−17.0 %) | 4.40 · −28.2 % (−28.6 %) | 5.08 | 142 / 292 MB/s (1T) |
+| **Tomoz `max`** *(TMZ2)* | **4.10** | **5.00** | **3.20** | **4.75** | 11.1 / 11.7 · 27.4 / 30.5 MB/s |
+| **Tomoz `balanced`** *(TMZ2, default)* | **4.14** | **5.03** | **3.21** | **4.76** | 18.6 / 20.5 · 43.8 / 52.8 MB/s |
+| **Tomoz `fast`** *(TMZ2)* | 4.28 | 5.14 | 3.29 | 4.80 | 28.5 / 33.7 · 65.7 / 85.6 MB/s |
+| **Tomoz `turbo`** *(TMZ2)* | 4.41 | 5.31 | 3.40 | 4.82 | **61.2 / 90.0 · 120 / 208 MB/s** |
+| JPEG-XL, effort 7 | 4.37 · −5.1 % (`max` −6.2 %) | 5.20 · −3.7 % (−4.5 %) | 3.60 · −10.9 % (−11.4 %) | 4.79 · −0.3 % | 3.4 / 25.7 MB/s (1T) |
+| JPEG-LS | 4.59 · −9.9 % (`turbo` −3.9 %) | 5.60 · −11.8 % (−6.7 %) | 4.07 · −23.2 % (−18.3 %) | 4.83 · −1.8 % (`turbo` −0.2 %) | 136 / 162 MB/s (1T) |
+| JPEG 2000 (reversible) | 4.74 · −12.6 % (−13.6 %) | 5.64 · −12.0 % (−12.8 %) | 4.21 · −25.1 % (−25.5 %) | 4.88 · −2.2 % | 22.3 / 25.2 MB/s (1T) |
+| HTJ2K | 5.06 · −18.3 % (−19.2 %) | 5.93 · −16.4 % (−17.2 %) | 4.40 · −28.3 % (−28.7 %) | 5.08 · −7.0 % | 142 / 292 MB/s (1T) |
 
-Four built-in profiles span archival density to interactive viewing:
-`fast`, `balanced` and `max` write standard `TMZ1` v1 containers (with
-`balanced` 100 % bit-identical to v0.1–v0.3), while `TMZ2` v2 (`--v2` or
-`--profile turbo`) replaces serial adaptive range coding with 4-way interleaved
-10-bit rANS + 64-bit bypass bitbuffer + 4-strip column parallelism. On Arm
-Neoverse-N1 (6-volume speed subset), `balanced` v1 reaches 17.0 / 17.2 MB/s per
-core (41–45 MB/s on 4 cores; up to 49–54 MB/s on CT), `fast` v2 decodes at
-34.2 MB/s on 1 core (faster than JPEG-XL e7's 25.7 MB/s) and 87.3 MB/s on 4
-cores, and `turbo` v2 reaches **90.5 MB/s (1T) / 208.2 MB/s (4T)** decode
-(51 ms per 8-slice CT slab, **123 / 208 MB/s** 4T; up to **265 MB/s** on PET
-and **275 MB/s** on 2-D) while staying 8.0 % smaller than JPEG-LS and 14.8 %
-smaller than HTJ2K across the 27 TCIA volumes — and even smaller than JPEG-XL
-e7/e9 on PET and CHAOS. `TMZ2` also adds native lossless RGB coding via
-reversible integer **YCoCg-R** lifting (1–15 bit; direct planes for 16-bit) across
-the codec, DICOM archives (`TMZD` v2), gateway, Python and WebAssembly. Peak
-CLI memory is near 1× raw volume size (94.5–95.2 MiB on an 83.9 MB CT). The
-TCIA figures of `fast`/`balanced`/`max` (v1) are reproduced byte for byte by
-`eval/tz1/profiles.csv`; the CHAOS, MosMedData and JPEG-XL e9 figures come
-from the paper's extended evaluation. Real DICOM series held out from training,
+Since Tomoz 0.5, all four built-in profiles (`turbo`, `fast`, `balanced` and
+`max`) write enhanced **`TMZ2`** containers by default (4-way interleaved
+10-bit rANS + 64-bit raw bypass bitbuffer + 4-strip column parallelism with
+causal strip-boundary seeding and 32-context sub-pixel ZigZag sign folding),
+strictly beating legacy `TMZ1` on **every** modality and cohort while decoding
+11–32 % faster (`--v1` / `version=1` remains supported for 100 % bit-identical
+`TMZ1` v0.1–v0.4 containers, and decoders read `TMZ1`, v0.4 `TMZ2` and v0.5
+`TMZ2` transparently). On Arm Neoverse-N1 (6-volume speed subset), default
+`balanced` reaches 18.6 / 20.5 MB/s per core (43.8 / 52.8 MB/s on 4 cores),
+`fast` decodes at 33.7 MB/s on 1 core (faster than JPEG-XL e7's 25.7 MB/s) and
+85.6 MB/s on 4 cores, `max` breaks under **4.10 bps** on CT and CHAOS and under
+**5.00 bps** on MR while beating JPEG-XL e7 on **95/102** clinical series
+(including 43/45 on 8 mm MosMedData), and `turbo` reaches **90.0 MB/s (1T) /
+207.9 MB/s (4T)** decode (51 ms per 8-slice CT slab; up to 247 MB/s on PET and
+267 MB/s on 2-D) while staying 8.0 % smaller than JPEG-LS on TCIA volumes,
+0.2 % smaller than JPEG-LS on 2-D images (6/10) and 14.8 % smaller than HTJ2K
+(102/102). `TMZ2` also provides native lossless RGB coding via reversible
+integer **YCoCg-R** lifting (1–15 bit; direct planes for 16-bit) across the
+codec, DICOM archives (`TMZD` v2), gateway, Python and WebAssembly. Peak CLI
+memory is near 1× raw volume size (95.2–99.0 MiB on an 83.9 MB CT). The TCIA
+figures of all four profiles are reproduced byte for byte by
+`eval/tz1/profiles.csv`; the CHAOS, MosMedData and JPEG-XL e9 figures come from
+the paper's extended evaluation. Real DICOM series held out from training,
 packed as archives: LIDC-IDRI CT, 107.9 MB → 46.1 MB and 107.4 MB → 41.3 MB,
 every file restored byte for byte. [Full results and protocol](docs/evaluation.md).
 
@@ -93,10 +96,11 @@ every file restored byte for byte. [Full results and protocol](docs/evaluation.m
 
 ```sh
 cargo install tomoz-cli
-tomoz encode ct.npy                            # → ct.npy.tmz (balanced TMZ1)
+tomoz encode ct.npy                            # → ct.npy.tmz (balanced TMZ2)
 tomoz --profile turbo encode ct.npy            # → TMZ2, 200+ MB/s decode on 4 cores
-tomoz --profile fast --v2 encode ct.npy        # → TMZ2 neural, ~87 MB/s decode
-tomoz --profile max encode ct.npy              # → maximum compression
+tomoz --profile fast encode ct.npy             # → TMZ2 neural, ~86 MB/s decode
+tomoz --profile max encode ct.npy              # → maximum compression (TMZ2)
+tomoz --v1 encode ct.npy                       # → legacy TMZ1 (v0.1–v0.4 compatible)
 tomoz decode ct.npy.tmz -o back.npy
 tomoz dicom pack series/ -o series.tmzd        # grayscale & lossless RGB (YCoCg-R)
 tomoz dicom unpack series.tmzd -o restored/    # identical files
@@ -250,11 +254,11 @@ eval/             published evaluation results
   RGB pixel data; already-compressed DICOM transfer syntaxes (e.g. JPEG-LS,
   JPEG 2000) and non-RGB colour spaces are stored verbatim with zstd.
 - On single 2-D images (radiographs, mammograms) Tomoz is closely matched with
-  JPEG-XL (`balanced` v2 / `max` v1 average 4.76 vs 4.79 bps); its largest
-  advantage is on 3-D volumes.
-- Maximum-compression neural profiles (`balanced` 17–21 MB/s 1T / 45–54 MB/s
-  4T, `max` 11 / 27 MB/s) decode slower than HTJ2K; use `--profile fast --v2`
-  (34 / 87 MB/s) or `--profile turbo` (90 / 208 MB/s) when interactive viewing
+  JPEG-XL (`max` averages 4.75 and `balanced` 4.76 vs JPEG-XL e7's 4.79 bps);
+  its largest advantage is on 3-D volumes.
+- Maximum-compression neural profiles (`balanced` 19–21 MB/s 1T / 44–53 MB/s
+  4T, `max` 11–12 / 27–30 MB/s) decode slower than HTJ2K; use `--profile fast`
+  (34 / 86 MB/s) or `--profile turbo` (90 / 208 MB/s) when interactive viewing
   or fast preprocessing dominates, and keep Blosc2 `.b2nd` for random `float32`
   GPU training patches.
 - The gateway is a single node; it is not a distributed object store.

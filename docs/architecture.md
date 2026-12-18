@@ -57,7 +57,7 @@ Tomoz is designed around five constraints:
 
 | Crate | Role | Notes |
 |---|---|---|
-| `tomoz-entropy` | Range coder, adaptive 16-symbol and binary models, bypass bits | `no_std`; never panics on malformed input |
+| `tomoz-entropy` | 4-way interleaved 10-bit rANS + 64-bit raw bypass (`TMZ2`), and legacy range coder + adaptive models (`TMZ1`) | `no_std`; never panics on malformed input |
 | `tomoz-nn` | Integer MLP runtime: 8-bit weights and activations, 32-bit accumulators | Scalar, NEON (i16 and dot-product), AVX2 and WASM SIMD kernels, all bit-identical; loader proves accumulators cannot overflow |
 | `tomoz-codec` | The volume codec and `.tmz` container | Tiles coded in parallel (rayon); value mapping and histogram packing; model registry by content hash |
 | `tomoz-dicom` | Minimal, robust DICOM Part 10 parser and native pixel layouts | Explicit/implicit VR, big endian, undefined lengths, sequences; keeps exact byte offsets |
@@ -87,12 +87,13 @@ order:
    *shape* of the signal, independent of its absolute intensity and
    contrast. (Feeding absolute intensities made the models overfit to
    scanners; see [ADR 0003](decisions/0003-relative-inputs.md).)
-2. **Network.** A 12-input (first slice of a tile) or 30-input (other slices)
-   integer MLP outputs six numbers. Three built-in profiles trade speed
-   against ratio without changing the container format: `fast` (16 hidden
-   units, single layer), `balanced` (default, 48×48) and `max` (96×96,
-   trained with multi-spacing slice-stride augmentation and
-   radiography-balanced 2-D sampling).
+2. **Network (or analytical `turbo`).** A 12-input (first slice of a tile) or
+   30-input (other slices) integer MLP outputs six numbers. Four built-in
+   profiles span interactive viewing to archival density: `turbo` (analytical
+   3-D gradient-blended predictor, no neural weights), `fast` (16 hidden units,
+   single layer), `balanced` (default, 48×48) and `max` (96×96, trained with
+   multi-spacing slice-stride augmentation and radiography-balanced 2-D
+   sampling).
 3. **Head.** Four outputs weight a linear predictor over the left neighbours
    (`W`, `WW`, `WWW`, relative to `r`), giving the predicted mean in 1/16
    units; two outputs give the log-scale of the residual distribution. The
@@ -100,11 +101,13 @@ order:
    context, and keeping them in an exact linear head lets the network be
    computed for a whole row at once, before the row is coded.
 4. **Flat regions.** Where the neighbourhood is constant (air, padding,
-   background), a single adaptive bit says "same as the left neighbour".
-5. **Residual coding.** The residual is coded with adaptive models selected
-   by the predicted scale: a 16-symbol token for the high part, bypass bits
-   for the low bits, an adaptive sign bit whose context includes the
-   fractional part of the predicted mean.
+   background), a single binary flag says "same as the left neighbour".
+5. **Residual coding.** Since Tomoz 0.5, all profiles write `TMZ2` by default:
+   rows of width ≥ 16 split into 4 column strips coded in lockstep with 4-way
+   interleaved static-histogram 10-bit rANS + 64-bit raw bypass bits, ZigZag
+   sign folding for sub-pixel neural skew, and optional reversible `YCoCg-R`
+   lifting for lossless 1–15-bit RGB. Legacy `TMZ1` (`--v1`) remains 100 %
+   supported for bit-exact v0.1–v0.4 compatibility.
 
 Every step is integer arithmetic with fully specified rounding. The Python
 training code in `lab/` implements the same integer computation, and golden

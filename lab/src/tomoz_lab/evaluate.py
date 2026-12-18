@@ -141,7 +141,11 @@ PROFILE_GROUPS = {
 }
 
 
-def profiles(data_dir: Path, out_csv: Path, names: tuple[str, ...] = ("fast", "balanced", "max")) -> None:
+def profiles(
+    data_dir: Path,
+    out_csv: Path,
+    names: tuple[str, ...] = ("turbo", "fast", "balanced", "max"),
+) -> None:
     """Codes every test volume with each built-in predictor profile, with the
     tiling of :func:`run`, checks the round trip and writes sizes and the
     SHA-256 of each container. Sizes and hashes are deterministic: any

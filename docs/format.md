@@ -41,7 +41,7 @@ offset  size  field
     21     1  signed (0 or 1; must be 0 for RGB)
     22     1  v1: reserved (0); v2: channels (1 = grayscale, 3 = RGB)
     23     1  v1: reserved (0); v2: coding_mode (bit 0: 0=neural, 1=turbo;
-              bit 1: 0=none, 1=YCoCg-R)
+              bit 1: 0=none, 1=YCoCg-R; bit 2: 0=v0.4 legacy, 1=v0.5 enhanced)
     24     4  offset (i32): the sample value of mapped value 0 (plane 0)
     28     4  max_mapped (i32): the largest mapped value (plane 0)
     32     2  slab: slices per tile (> 0)
@@ -225,30 +225,44 @@ Source: [`tile_v2.rs`](../crates/tomoz-codec/src/tile_v2.rs),
 [`rans.rs`](../crates/tomoz-entropy/src/rans.rs),
 [`bits.rs`](../crates/tomoz-entropy/src/bits.rs).
 
-`TMZ2` (`version = 2`) keeps the same tile-indexed container structure,
-CRC-32C per tile, SHA-256 over the 16-bit LE samples and deterministic integer
-arithmetic as `TMZ1`, while replacing the serial per-symbol adaptive range
-coder with a block-based **4-way interleaved 10-bit rANS coder** (`M = 1024`,
-16-bit renormalisation, division-free reciprocal multiplication on encode and
-10-bit LUT on decode) paired with a separate **64-bit little-endian raw bypass
-bitbuffer**.
+`TMZ2` (`version = 2`, the default container format since Tomoz 0.5) keeps the
+same tile-indexed container structure, CRC-32C per tile, SHA-256 over the 16-bit
+LE samples and deterministic integer arithmetic as `TMZ1`, while replacing the
+serial per-symbol adaptive range coder with a block-based **4-way interleaved
+10-bit rANS coder** (`M = 1024`, 16-bit renormalisation, division-free
+reciprocal multiplication on encode and 10-bit LUT on decode) paired with a
+separate **64-bit little-endian raw bypass bitbuffer**. Decoders accept `TMZ1`
+(`version = 1`), legacy v0.4 `TMZ2` (`coding_mode` bit 2 = `0`) and enhanced
+v0.5 `TMZ2` (`coding_mode` bit 2 = `1`) transparently.
 
-- **4-strip column parallelism.** Tiles with `width ≥ 32` split each row into
+- **4-strip column parallelism.** Tiles with `width ≥ 16` split each row into
   4 column strips decoded in lockstep across 4 independent rANS lanes, breaking
-  the serial data dependency between adjacent pixels. Each rANS block covers a
-  contiguous batch of slices (targeting ≈ 1 M samples) with static per-block
-  frequency tables (up to 20 contexts of 16 tokens + 4 binary flat contexts)
-  serialised at the start of the block. Residuals are mapped to unsigned
-  integers via ZigZag (`2e` for `e ≥ 0`, `-2e - 1` for `e < 0`), eliminating
-  separate sign-context branches.
+  the serial data dependency between adjacent pixels. In enhanced v0.5 `TMZ2`
+  (`coding_mode` bit 2 = `1`), the left boundary of strips `1..3` is causally
+  seeded from the already-available row reference `r` at columns `x0 − 1..x0 − 3`
+  (removing boundary prediction errors without reintroducing cross-strip
+  serial dependencies). Each rANS block covers a contiguous batch of slices
+  (targeting ≈ 1 M samples) with static per-block frequency tables (up to 20
+  contexts in legacy v0.4 `TMZ2` or 32 contexts in enhanced v0.5 neural `TMZ2`,
+  each 16 tokens, plus 4 binary flat contexts) serialised at the start of the
+  block. Residuals are mapped to unsigned integers via ZigZag (`2e` for `e ≥ 0`,
+  `−2e − 1` for `e < 0`), eliminating separate sign-context branches.
 - **Predictors (`coding_mode` bit 0).**
   - `0` (`Neural`): runs the exact same deterministic integer MLP + linear head
     (`fast`, `balanced` or `max` models) as `TMZ1`, coding residuals through
-    the 4-way rANS backend for higher decode throughput.
+    the 4-way rANS backend for higher decode throughput. In enhanced v0.5 `TMZ2`
+    (`coding_mode` bit 2 = `1`), sub-pixel mean skew (`frac = mu16 − 16·predicted`)
+    is folded into ZigZag sign parity (`flip = frac > 0`, coding `−e` when
+    positive so the higher-probability side always maps to odd ZigZag tokens)
+    and all 32 token contexts are partitioned into 12 scale × 2 skew buckets
+    (`|frac| ≥ 4`) for `k = 0` plus 8 full sub-octave scale buckets for `k ≥ 1`.
   - `1` (`Turbo`): replaces the neural network with an integer 3-D
     gradient-blended MED/planar analytical predictor (`W`, `N`, `NW`, `NE`,
     `P`, `PW`, `PN`, `P2`), achieving 150–250+ MB/s on 4 cores with no neural
-    model required (`model_2d` and `model_3d` are all zeros).
+    model required (`model_2d` and `model_3d` are all zeros). In enhanced v0.5
+    `TMZ2` (`coding_mode` bit 2 = `1`), 2-D slices (and the first slice of each
+    3-D slab) use a noise-reduced NE-blended MED predictor
+    `(median3(W, N, W+N−NW) + median3(W, N, (2W+2N−NW+NE+2)>>2) + 1) >> 1`.
 - **Lossless RGB (`channels = 3`, `coding_mode` bit 1).**
   - For unsigned 1..=15-bit RGB (`coding_mode` bit 1 = `1`), each voxel is
     transformed by exact integer **reversible YCoCg-R lifting**:

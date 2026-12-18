@@ -7,6 +7,72 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
+### Changed
+
+- **`TMZ2` (v2) is now the default container format across all profiles**
+  (`turbo`, `fast`, `balanced` and `max`) in `tomoz-codec`, `tomoz-cli`,
+  `tomoz-archive`, `tomoz-gateway`, `tomoz-python` (including `tomoz.nnunet`)
+  and `tomoz-wasm` / the web viewer.
+  - Legacy `TMZ1` (v0.1–v0.4) and legacy v0.4 `TMZ2` containers decode
+    transparently with 100 % bit-exact backward compatibility.
+  - Explicit `TMZ1` encoding remains available via `FormatVersion::V1`,
+    CLI `--v1`, Python `version=1` and JS `{ version: 1 }` (all 21 `TMZ1`
+    conformance vectors remain byte-identical, plus 6 new `TMZ2` conformance
+    vectors covering all profiles and 8-/16-bit inputs).
+- **Enhanced `TMZ2` entropy and prediction coding (`MODE_ENHANCED_V2`, header
+  byte 23 bit 2):**
+  - Neural `TMZ2` (`fast`, `balanced`, `max`): sub-pixel mean skew
+    (`frac = mu16 − 16·predicted`) is folded into ZigZag parity across all 32
+    token contexts (`12 scale × 2 skew` for `k = 0`, `8` full sub-octave
+    buckets for `k ≥ 1`), with causal strip-boundary seeding from the row
+    reference `r`. Eliminates the v0.4 PET regression completely and strictly
+    beats `TMZ1` on **every** cohort and modality:
+    - **`balanced` (TMZ2, default):** CT `4.143` (−0.023 vs v1), MR `5.035`
+      (−0.018), PET `3.213` (−0.006), 2-D `4.758` (−0.014), CHAOS `4.136`
+      (−0.021), MosMedData `4.735` (−0.024), smaller than `balanced` v1 on
+      93/102 series while decoding 19 % faster (`20.5 / 52.8 MB/s` 1T/4T).
+    - **`max` (TMZ2):** breaks under **4.10 bps** on TCIA CT (`4.097`) and
+      CHAOS (`4.097`, −10.0 % vs JPEG-XL e7, 20/20), breaks under **5.00 bps**
+      on MR (`4.995`), hits `3.200` on PET, `4.749` on 2-D and **`4.680`** on
+      8 mm MosMedData (beating JPEG-XL e7 on **43/45** studies and **95/102**
+      clinical series overall, and beating JPEG-XL e9 on **71/102** series at
+      33× faster 4T encode) while decoding 11 % faster (`11.7 / 30.5 MB/s`).
+    - **`fast` (TMZ2):** beats `fast` v1 on every cohort (90/102 series) at
+      `33.7 / 85.6 MB/s` decode (faster than JPEG-XL e7 even on 1 core).
+  - `Turbo` `TMZ2`: noise-reduced NE-blended MED on 2-D slices drops TCIA 2-D
+    rate by **−0.056 bps** (`4.879 → 4.823`, beating JPEG-LS `4.829` on 6/10)
+    and 8-bit RGB histopathology by **−0.092 bps** (`4.911 → 4.819`), keeping
+    `90.0 / 207.9 MB/s` (1T/4T) decode and 102/102 wins over HTJ2K.
+  - `tomoz-entropy`: zero-reallocation `BitWriter` reuse, encode-only
+    `RansTable::fill_encode_freqs` (skipping the 4 KiB decode LUT during
+    encoding), and direct `RansEncoder::append_to` block streaming.
+
+### Added
+
+- **Batched WebAssembly SIMD128 kernel (`tomoz-nn`):** 4-sample × 8-output
+  batched `i32x4_dot_i16x8` GEMM with SIMD clamping speeds up browser/Node.js
+  neural coding by **+28 % (`fast`), +60 % (`balanced`) and +64 % (`max`)**,
+  bit-identical to native kernels.
+- **Zero-copy pinned `Container` handle (`@zeroxshot/tomoz`):** `tomoz.open(bytes)`
+  pins a container once in WASM linear memory (`handle.info()`,
+  `handle.decode({ slices })`, `handle.bytes()`, `handle.close()`) with
+  `FinalizationRegistry` cleanup so repeated interactive slice/slab decodes
+  never re-copy the full container across the JS/WASM boundary.
+- **Interactive Web Viewer responsiveness & loading UX (`crates/tomoz-wasm/js/demo/`):**
+  - 3-worker pipeline (`encodeWorker`, interactive `decodeWorker`, and a
+    second-core `prefetchWorker` pre-decoding adjacent slabs `±1, ±2`) paired
+    with a 128 MiB main-thread LRU slab cache, 75 ms uncached scrub debounce,
+    reused `ImageData` canvas buffer, one-time initial auto-windowing, and
+    adaptive interactive browser slab sizing (`slab 4` neural / `slab 8` turbo
+    on 512×512 CT, cutting cold-slab latency 4×–14×).
+  - Clear loading and re-compression UI: animated determinate/indeterminate
+    progress bars, moving `...` indicator, elapsed timer, translucent canvas
+    overlay with a working **Cancel** button (terminates and respawns the
+    encoder worker while preserving the active container), determinate DICOM
+    series stacking progress, and a corner decoding badge for cold slabs.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
