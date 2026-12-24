@@ -135,7 +135,11 @@ Python reference prediction by prediction (`tz2.json` those of TZ2), and
 `eval/tz1/profiles.csv` (`TMZ3`) and `eval/tz1/profiles-v2.csv` (`TMZ2`)
 reproduce the test-set results byte for byte.
 
-PyTorch on CPU is deterministic for a fixed thread count; retraining on
-another machine gives models of equivalent quality but not necessarily the
-same bytes. Containers record model identifiers, so a decoder with the
+PyTorch on CPU is deterministic for a fixed thread count, but retraining with
+another version or build of it, or on another machine, gives models of equivalent
+quality and not necessarily the same bytes. TZ1 was trained with PyTorch 2.14.1,
+which `lab/uv.lock` pinned until Tomoz 0.5.0: use the lab of that tag to retrain
+it. TZ2 was trained with 2.15.0 (CUDA 13.2 build, on the CPU) and NumPy 2.5.5;
+the CPU build in the lock gives a `tz2-fast-2d` that validates at 5.988 bits/sample
+instead of 5.985. Containers record model identifiers, so a decoder with the
 shipped models always decodes containers made with them.
