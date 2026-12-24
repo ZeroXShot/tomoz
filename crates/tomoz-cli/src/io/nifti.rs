@@ -5,11 +5,13 @@
 //! byte for byte.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use tomoz_codec::Volume;
+use tomoz_codec::{Volume, VolumeInfo};
+
+use super::samples::{self, Layout};
 
 /// Prefix of the metadata that marks a NIfTI header.
 pub const METADATA_TAG: &[u8; 8] = b"nifti1\0\0";
@@ -42,9 +44,10 @@ pub fn read_file(path: &Path) -> Result<Nifti> {
     }
 }
 
-/// Streams a single uncompressed NIfTI-1 image from `r` directly into 16-bit
-/// [`Volume`] storage.
-pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
+/// Reads everything before the voxels of a single uncompressed NIfTI-1 image,
+/// leaving `r` at the first voxel: the header with its extensions and the
+/// layout of the voxels.
+pub fn read_header<R: Read>(mut r: R) -> Result<(Vec<u8>, Layout)> {
     let mut fixed = [0u8; 352];
     r.read_exact(&mut fixed).map_err(|_| anyhow::anyhow!("too short for a NIfTI-1 file"))?;
     let big_endian = match (i32::from_le_bytes(fixed[0..4].try_into()?), i32::from_be_bytes(fixed[0..4].try_into()?)) {
@@ -84,75 +87,48 @@ pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
         512 => (16, false),
         t => bail!("NIfTI datatype {t} is not supported: Tomoz codes 8- and 16-bit integers"),
     };
-    let n = w.checked_mul(h).and_then(|v| v.checked_mul(depth)).context("NIfTI dimensions overflow")?;
-    let expected = n.checked_mul(usize::from(bits / 8)).context("NIfTI byte length overflow")?;
-    if let Some(limit) = max_bytes
-        && (offset as u64).checked_add(expected as u64).is_none_or(|t| t > limit)
-    {
-        bail!("decompressed NIfTI exceeds {limit} bytes");
-    }
+    let info = VolumeInfo { depth, height: h, width: w, channels: 1, bits, signed };
+    let layout = Layout { info, offset: offset as u64, big_endian };
+    layout.byte_len().context("NIfTI dimensions overflow")?;
     let mut header = Vec::with_capacity(offset);
     header.extend_from_slice(&fixed);
     if offset > 352 {
         header.resize(offset, 0);
         r.read_exact(&mut header[352..]).context("voxel data missing")?;
     }
-    let mut buf = [0u8; 65536];
-    let mut remaining = n;
-    let volume = if signed {
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
-        if bits == 8 {
-            while remaining > 0 {
-                let take = remaining.min(buf.len());
-                r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
-                samples.extend(buf[..take].iter().map(|&v| i16::from(v as i8)));
-                remaining -= take;
-            }
-        } else {
-            while remaining > 0 {
-                let take = remaining.min(buf.len() / 2);
-                let bytes = &mut buf[..take * 2];
-                r.read_exact(bytes).context("voxel data truncated")?;
-                if big_endian {
-                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c)));
-                } else {
-                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c)));
-                }
-                remaining -= take;
-            }
-        }
-        Volume::from_i16_vec(depth, h, w, bits, samples)?
-    } else {
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(n).context("cannot allocate NIfTI samples")?;
-        if bits == 8 {
-            while remaining > 0 {
-                let take = remaining.min(buf.len());
-                r.read_exact(&mut buf[..take]).context("voxel data truncated")?;
-                samples.extend(buf[..take].iter().map(|&v| u16::from(v)));
-                remaining -= take;
-            }
-        } else {
-            while remaining > 0 {
-                let take = remaining.min(buf.len() / 2);
-                let bytes = &mut buf[..take * 2];
-                r.read_exact(bytes).context("voxel data truncated")?;
-                if big_endian {
-                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)));
-                } else {
-                    samples.extend(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
-                }
-                remaining -= take;
-            }
-        }
-        Volume::from_u16_vec(depth, h, w, bits, samples)?
-    };
-    let mut extra = [0u8; 1];
-    if r.read(&mut extra)? > 0 {
+    Ok((header, layout))
+}
+
+/// Streams a single uncompressed NIfTI-1 image of at most `max_bytes` bytes
+/// from `r` directly into 16-bit [`Volume`] storage.
+pub fn read_reader<R: Read>(mut r: R, max_bytes: Option<u64>) -> Result<Nifti> {
+    let (header, layout) = read_header(&mut r)?;
+    let len = layout.byte_len().and_then(|n| n.checked_add(layout.offset));
+    if let Some(limit) = max_bytes
+        && len.is_none_or(|t| t > limit)
+    {
+        bail!("decompressed NIfTI exceeds {limit} bytes");
+    }
+    let volume = samples::read_volume(&mut r, &layout)?;
+    if r.read(&mut [0u8; 1])? > 0 {
         bail!("trailing bytes after the voxel data are not supported");
     }
-    Ok(Nifti { header, volume, big_endian })
+    Ok(Nifti { header, volume, big_endian: layout.big_endian })
+}
+
+/// Container metadata: tag, endianness flag, header bytes.
+pub fn metadata(header: &[u8], big_endian: bool) -> Vec<u8> {
+    let mut m = METADATA_TAG.to_vec();
+    m.push(u8::from(big_endian));
+    m.extend_from_slice(header);
+    m
+}
+
+/// Header bytes and endianness flag stored by [`metadata`].
+pub fn split_metadata(metadata: &[u8]) -> Result<(&[u8], bool)> {
+    let rest = metadata.strip_prefix(METADATA_TAG.as_slice()).context("metadata is not a NIfTI header")?;
+    let (&big, header) = rest.split_first().context("truncated NIfTI metadata")?;
+    Ok((header, big == 1))
 }
 
 #[cfg(test)]
@@ -161,60 +137,9 @@ pub fn read(bytes: &[u8]) -> Result<Nifti> {
 }
 
 impl Nifti {
-    /// Container metadata: tag, endianness flag, header bytes.
+    /// Container metadata that restores the file.
     pub fn metadata(&self) -> Vec<u8> {
-        let mut m = METADATA_TAG.to_vec();
-        m.push(u8::from(self.big_endian));
-        m.extend_from_slice(&self.header);
-        m
-    }
-
-    /// Streams the rebuilt NIfTI file from container metadata and decoded voxels to `w`.
-    pub fn write_writer<W: Write>(metadata: &[u8], volume: &Volume, mut w: W) -> Result<()> {
-        let rest = metadata.strip_prefix(METADATA_TAG.as_slice()).context("metadata is not a NIfTI header")?;
-        let (&big, header) = rest.split_first().context("truncated NIfTI metadata")?;
-        w.write_all(header)?;
-        let mut buf = [0u8; 65536];
-        macro_rules! write_slice {
-            ($samples:expr) => {
-                if volume.bits() <= 8 {
-                    for chunk in $samples.chunks(buf.len()) {
-                        for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                            *dst = s as u8;
-                        }
-                        w.write_all(&buf[..chunk.len()])?;
-                    }
-                } else if big == 1 {
-                    for chunk in $samples.chunks(buf.len() / 2) {
-                        for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                            *dst = s.to_be_bytes();
-                        }
-                        w.write_all(&buf[..chunk.len() * 2])?;
-                    }
-                } else {
-                    for chunk in $samples.chunks(buf.len() / 2) {
-                        for (dst, &s) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                            *dst = s.to_le_bytes();
-                        }
-                        w.write_all(&buf[..chunk.len() * 2])?;
-                    }
-                }
-            };
-        }
-        if let Some(s) = volume.as_i16() {
-            write_slice!(s);
-        } else if let Some(s) = volume.as_u16() {
-            write_slice!(s);
-        }
-        Ok(())
-    }
-
-    /// Rebuilds the file into a byte buffer (used by tests).
-    #[cfg(test)]
-    pub fn restore(metadata: &[u8], volume: &Volume) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        Self::write_writer(metadata, volume, &mut out)?;
-        Ok(out)
+        metadata(&self.header, self.big_endian)
     }
 }
 
@@ -243,7 +168,12 @@ mod tests {
         let n = read(&bytes).unwrap();
         assert_eq!((n.volume.depth(), n.volume.height(), n.volume.width()), (2, 3, 4));
         assert_eq!(n.volume.sample(1), -600);
-        assert_eq!(Nifti::restore(&n.metadata(), &n.volume).unwrap(), bytes);
+        let metadata = n.metadata();
+        let (header, big_endian) = split_metadata(&metadata).unwrap();
+        let mut restored = header.to_vec();
+        let layout = Layout { info: samples::info_of(&n.volume), offset: 0, big_endian };
+        samples::write_volume(&n.volume, &layout, &mut restored).unwrap();
+        assert_eq!(restored, bytes);
     }
 
     #[test]

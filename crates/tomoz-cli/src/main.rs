@@ -1,14 +1,17 @@
 //! `tomoz`: compress, decompress and inspect medical image volumes.
 
+mod files;
 mod io;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tomoz_codec::{DecodeOptions, EncodeOptions, FormatVersion, Model, ModelSet, Predictor, Profile, Volume};
+use tomoz_codec::{
+    DecodeOptions, EncodeOptions, Family, FormatVersion, Model, ModelKind, ModelSet, Predictor, Profile,
+};
 
 #[derive(Parser)]
 #[command(name = "tomoz", version, about = "Learned lossless compression for medical image volumes")]
@@ -16,15 +19,17 @@ struct Cli {
     /// Built-in predictor profile (turbo, fast, balanced, max).
     #[arg(long, global = true, value_name = "PROFILE")]
     profile: Option<String>,
-    /// Use the legacy TMZ1 (v1) container format (grayscale neural profiles only).
+    /// Write TMZ1 containers, which every version of Tomoz reads (grayscale
+    /// neural profiles only).
     #[arg(long, global = true, conflicts_with = "v2")]
     v1: bool,
-    /// Use the TMZ2 (v2) 4-way rANS container format (default since 0.5).
+    /// Write TMZ2 containers, which Tomoz reads since 0.5 (the default is
+    /// TMZ3; --profile turbo always writes TMZ2).
     #[arg(long, global = true)]
     v2: bool,
-    /// Model files (TZM1): each replaces the profile's model of the same kind
+    /// Model files (.tzm): each replaces the profile's model of the same kind
     /// (2-D or 3-D) for encoding, and is added to the models available for
-    /// decoding.
+    /// decoding. TZM1 files code TMZ1 and TMZ2 containers, TZM2 files TMZ3.
     #[arg(long, global = true, value_name = "FILE")]
     model: Vec<PathBuf>,
     /// Largest volume (or DICOM stack), in samples, decoded [default: 2^34,
@@ -144,98 +149,61 @@ fn main() {
 }
 
 /// Models used for encoding, selected profile, and the registry used for decoding.
-fn models(profile: Option<&str>, paths: &[PathBuf]) -> Result<(Profile, ModelSet, Vec<Model>)> {
+fn models(
+    profile: Option<&str>,
+    paths: &[PathBuf],
+    version: Option<FormatVersion>,
+) -> Result<(Profile, ModelSet, Vec<Model>)> {
     let profile = match profile {
         Some(name) => name.parse::<Profile>().map_err(anyhow::Error::msg)?,
         None => Profile::Balanced,
     };
-    let mut set = ModelSet::for_profile(profile);
+    let load = |p: &PathBuf| -> Result<Model> {
+        Model::from_bytes(&fs::read(p).with_context(|| format!("reading {}", p.display()))?)
+            .with_context(|| format!("loading model {}", p.display()))
+    };
+    let given = paths.iter().map(load).collect::<Result<Vec<_>>>()?;
+    // A model needs a companion of its own generation.
+    let old = given.iter().any(|m| m.family() == Family::Tz1);
+    let version = version.unwrap_or(if old { FormatVersion::V2 } else { FormatVersion::V3 });
+    let mut set = ModelSet::for_version(profile, version);
     let mut registry = ModelSet::builtin_registry();
-    for p in paths {
-        let m = Model::from_bytes(&fs::read(p).with_context(|| format!("reading {}", p.display()))?)
-            .with_context(|| format!("loading model {}", p.display()))?;
+    for m in given {
         match m.kind() {
-            tomoz_codec::ModelKind::TwoD => set.two_d = m.clone(),
-            tomoz_codec::ModelKind::ThreeD => set.three_d = m.clone(),
+            ModelKind::TwoD => set.two_d = m.clone(),
+            ModelKind::ThreeD => set.three_d = m.clone(),
         }
         registry.push(m);
     }
     Ok((profile, set, registry))
 }
 
-fn encode_options_for(profile: Profile, set: ModelSet, explicit_model: bool, v1: bool) -> Result<EncodeOptions> {
-    if v1 && profile.is_turbo() && !explicit_model {
-        bail!("--v1 cannot be used with --profile turbo (Turbo requires TMZ2)");
-    }
-    let mut opts = if profile.is_turbo() && !explicit_model {
-        EncodeOptions::with_profile(Profile::Turbo)
-    } else {
-        EncodeOptions::with_models(set)
-    };
-    if v1 {
-        opts.version = FormatVersion::V1;
-    }
-    Ok(opts)
-}
-
-/// Reads a volume and the metadata that restores its original file, streaming
-/// from disk so the raw input file is never buffered alongside `Volume`.
-fn read_volume(path: &Path) -> Result<(Volume, Vec<u8>)> {
-    let name = path.to_string_lossy().to_lowercase();
-    if name.ends_with(".npy") {
-        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok((io::npy::read_reader(std::io::BufReader::new(file))?, Vec::new()))
-    } else if name.ends_with(".nii") || name.ends_with(".nii.gz") {
-        let n = io::nifti::read_file(path)?;
-        let meta = n.metadata();
-        Ok((n.volume, meta))
-    } else {
-        bail!("unknown input format for {} (expected .npy, .nii or .nii.gz)", path.display())
-    }
-}
-
-fn write_volume(path: &Path, volume: &Volume, metadata: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let name = path.to_string_lossy().to_lowercase();
-    enum Format {
-        Npy,
-        Nii,
-        NiiGz,
-    }
-    let fmt = if name.ends_with(".npy") {
-        Format::Npy
-    } else if name.ends_with(".nii.gz") {
-        Format::NiiGz
-    } else if name.ends_with(".nii") {
-        Format::Nii
-    } else {
-        bail!("unknown output format for {} (expected .npy, .nii or .nii.gz)", path.display());
-    };
-    let file = fs::File::create(path).with_context(|| format!("writing {}", path.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    match fmt {
-        Format::Npy => {
-            io::npy::write_writer(volume, &mut writer).with_context(|| format!("writing {}", path.display()))?;
+fn encode_options_for(
+    profile: Profile,
+    set: ModelSet,
+    explicit_model: bool,
+    version: Option<FormatVersion>,
+) -> Result<EncodeOptions> {
+    if profile.is_turbo() && !explicit_model {
+        if version == Some(FormatVersion::V1) {
+            bail!("--v1 cannot be used with --profile turbo (Turbo requires TMZ2)");
         }
-        Format::NiiGz => {
-            let mut gz = flate2::write::GzEncoder::new(&mut writer, flate2::Compression::default());
-            io::nifti::Nifti::write_writer(metadata, volume, &mut gz)
-                .context("the container does not hold a NIfTI header")?;
-            gz.finish().with_context(|| format!("writing {}", path.display()))?;
-        }
-        Format::Nii => {
-            io::nifti::Nifti::write_writer(metadata, volume, &mut writer)
-                .context("the container does not hold a NIfTI header")?;
-        }
+        return Ok(EncodeOptions::with_profile(Profile::Turbo));
     }
-    writer.flush().with_context(|| format!("writing {}", path.display()))
+    let options = EncodeOptions::with_models(set);
+    Ok(EncodeOptions { version: version.unwrap_or(options.version), ..options })
 }
 
 #[allow(clippy::print_stdout)]
 fn run(cli: Cli) -> Result<()> {
     let explicit_models = cli.profile.is_some() || !cli.model.is_empty();
-    let (profile, set, registry) = models(cli.profile.as_deref(), &cli.model)?;
-    let base_encode = encode_options_for(profile, set.clone(), !cli.model.is_empty(), cli.v1)?;
+    let version = match (cli.v1, cli.v2) {
+        (true, _) => Some(FormatVersion::V1),
+        (_, true) => Some(FormatVersion::V2),
+        _ => None,
+    };
+    let (profile, set, registry) = models(cli.profile.as_deref(), &cli.model, version)?;
+    let base_encode = encode_options_for(profile, set.clone(), !cli.model.is_empty(), version)?;
     // Files named on the command line are trusted like the user's own: the
     // limit is that of Tomoz 0.1 and 0.2, which therefore decodes every
     // container they wrote.
@@ -243,37 +211,20 @@ fn run(cli: Cli) -> Result<()> {
     let decode_options = DecodeOptions { max_samples, ..DecodeOptions::with_registry(&registry) };
     match cli.command {
         Command::Encode { input, output, slab, stripe, no_packing } => {
-            let (volume, metadata) = read_volume(&input)?;
             let options = EncodeOptions { slab, stripe, packing: !no_packing, ..base_encode };
-            let t = Instant::now();
-            let bytes = tomoz_codec::encode_with_metadata(&volume, &metadata, &options)?;
-            let secs = t.elapsed().as_secs_f64();
-            let samples = volume.len() as f64;
-            let raw_bytes = volume.raw_bytes() as f64;
-            drop(volume);
             let output = output.unwrap_or_else(|| PathBuf::from(format!("{}.tmz", input.display())));
-            fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
+            let t = Instant::now();
+            let done = files::encode(&input, &output, &options)?;
             println!(
                 "{} → {}: {:.3} bits/sample, ratio {:.2} (vs 16-bit), {:.1} MB/s",
                 input.display(),
                 output.display(),
-                bytes.len() as f64 * 8.0 / samples,
-                raw_bytes / bytes.len() as f64,
-                raw_bytes / 1e6 / secs
+                done.container_bytes as f64 * 8.0 / done.samples as f64,
+                done.raw_bytes as f64 / done.container_bytes as f64,
+                done.raw_bytes as f64 / 1e6 / t.elapsed().as_secs_f64()
             );
         }
-        Command::Decode { input, output } => {
-            let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            let volume = tomoz_codec::decode(&bytes, &decode_options)?;
-            let name = output.to_string_lossy().to_lowercase();
-            let metadata = if name.ends_with(".nii") || name.ends_with(".nii.gz") {
-                tomoz_codec::inspect(&bytes)?.metadata
-            } else {
-                Vec::new()
-            };
-            drop(bytes);
-            write_volume(&output, &volume, &metadata)?;
-        }
+        Command::Decode { input, output } => files::decode(&input, &output, &decode_options)?,
         Command::Info { input, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let h = tomoz_codec::inspect(&bytes)?;
@@ -354,7 +305,7 @@ fn run(cli: Cli) -> Result<()> {
             })?;
         }
         Command::Bench { input, repeat, threads, json } => {
-            let (volume, _) = read_volume(&input)?;
+            let (volume, _) = files::read_volume(&input)?;
             let kernel = if base_encode.predictor == Predictor::Turbo {
                 "turbo-rans4"
             } else {
