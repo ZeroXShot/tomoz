@@ -145,10 +145,12 @@ def profiles(
     data_dir: Path,
     out_csv: Path,
     names: tuple[str, ...] = ("turbo", "fast", "balanced", "max"),
+    version: int | None = None,
 ) -> None:
     """Codes every test volume with each built-in predictor profile, with the
     tiling of :func:`run`, checks the round trip and writes sizes and the
-    SHA-256 of each container. Sizes and hashes are deterministic: any
+    SHA-256 of each container, of the given format version (by default, the one
+    that each profile writes). Sizes and hashes are deterministic: any
     machine reproduces this file byte for byte."""
     import hashlib
 
@@ -164,7 +166,7 @@ def profiles(
             vol = np.load(data_dir / f"{m['id']}.npy")
             slab = 1 if m["modality"] in PROJECTION_MODALITIES else 32
             for name in names:
-                data = tomoz.encode(vol, slab=slab, profile=name)
+                data = tomoz.encode(vol, slab=slab, profile=name, version=version)
                 lossless = bool(np.array_equal(tomoz.decode(data), vol))
                 log.info("%s %s: %d bytes", m["id"], name, len(data))
                 w.writerow(

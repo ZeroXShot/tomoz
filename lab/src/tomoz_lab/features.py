@@ -8,7 +8,7 @@ mean and a log-scale. The Rust implementation in ``crates/tomoz-codec`` must
 match it bit for bit; ``tomoz-lab golden`` writes test vectors from this
 module that the Rust tests replay.
 
-Conventions (see docs/algorithms.md):
+Conventions:
 
 * A tile is a stack of slices coded independently. Slice 0 of a tile is
   coded with the 2-D model (rows above only); later slices with the 3-D model,
