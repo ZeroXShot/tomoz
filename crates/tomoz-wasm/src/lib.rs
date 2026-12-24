@@ -337,8 +337,8 @@ pub unsafe extern "C" fn tomoz_encode_with_profile(
 /// Full encoder ABI supporting grayscale (`channels = 1`) and lossless RGB
 /// (`channels = 3`, unsigned, `YCoCg-R` for `1..=15` bits), profiles
 /// (`0` = balanced, `1` = fast, `2` = max, `3` = turbo), container version
-/// (`0` = default `TMZ2`, `1` = legacy `TMZ1`, `2` = `TMZ2`), and optional
-/// opaque `metadata`.
+/// (`0` = the default of the profile, `1` = `TMZ1`, `2` = `TMZ2`, `3` =
+/// `TMZ3`), and optional opaque `metadata`.
 ///
 /// # Safety
 ///
@@ -374,7 +374,8 @@ pub unsafe extern "C" fn tomoz_encode_ex(
         0 => None,
         1 => Some(FormatVersion::V1),
         2 => Some(FormatVersion::V2),
-        _ => return fail(format!("unknown container version {version} (expected 0=auto, 1=TMZ1, 2=TMZ2)")),
+        3 => Some(FormatVersion::V3),
+        _ => return fail(format!("unknown container version {version} (expected 0=auto, 1=TMZ1, 2=TMZ2, 3=TMZ3)")),
     };
     if channels != 1 && channels != 3 {
         return fail(format!("unsupported channel count {channels} (expected 1 or 3)"));
@@ -413,12 +414,11 @@ pub unsafe extern "C" fn tomoz_encode_ex(
         return fail("slab and stripe must be below 65536");
     };
     let defaults = EncodeOptions::with_profile(profile);
-    let resolved_version = version.unwrap_or(if channels == 3 { FormatVersion::V2 } else { defaults.version });
     let options = EncodeOptions {
         slab: if slab == 0 { defaults.slab } else { slab },
         stripe: if stripe == 0 { defaults.stripe } else { stripe },
         packing: packing != 0,
-        version: resolved_version,
+        version: version.unwrap_or(defaults.version),
         ..defaults
     };
     match tomoz_codec::encode_with_metadata(&volume, metadata, &options) {

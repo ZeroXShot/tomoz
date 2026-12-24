@@ -26,7 +26,7 @@ const handle = tomoz.open(bytes);
 const part = handle.decode({ slices: [40, 42] }); // decodes only the tiles holding slices 40..42
 handle.close();
 
-// Encoding (TMZ2 by default; profile: "turbo" | "fast" | "balanced" | "max"):
+// Encoding (TMZ3 by default, TMZ2 for "turbo"; profile: "turbo" | "fast" | "balanced" | "max"):
 const container = tomoz.encode(
   { depth, height, width, bits: 12, signed: true, data },
   { slab: 16, profile: "balanced" },
@@ -43,7 +43,7 @@ decoding and adjacent-slab prefetching in separate Web Workers).
 
 ```sh
 npm run build   # cargo build --release --target wasm32-unknown-unknown -p tomoz-wasm
-npm test        # conformance: native TMZ1 and TMZ2 container bytes, bit for bit
+npm test        # conformance: native TMZ1, TMZ2 and TMZ3 container bytes, bit for bit
 npm run demo    # the viewer on http://127.0.0.1:8765/demo/
 ```
 

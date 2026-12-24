@@ -887,7 +887,7 @@ async function selectProfile(profile, version) {
 
   beginBusy({
     label: `re-compressing with ${profile}`,
-    detail: `${shape} · ${(vol.data.byteLength / 1e6).toFixed(1)} MB · TMZ2`,
+    detail: `${shape} · ${(vol.data.byteLength / 1e6).toFixed(1)} MB · TMZ${version}`,
     onCancel: () => {
       activeJobId++;
       encodeWorker.abortAll("cancelled by user");
@@ -942,7 +942,7 @@ $("phantom").addEventListener("click", async () => {
   updateProfileButtons(view.profile);
   beginBusy({
     label: `compressing sample CT (${view.profile})`,
-    detail: "64 × 256 × 256 · 8.4 MB · TMZ2",
+    detail: `64 × 256 × 256 · 8.4 MB · TMZ${view.version}`,
     onCancel: () => {
       activeJobId++;
       encodeWorker.abortAll("cancelled by user");

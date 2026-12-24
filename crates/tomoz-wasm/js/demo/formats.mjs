@@ -1,5 +1,5 @@
 // Browser and Node.js format readers for the Tomoz viewer:
-//   - Tomoz containers (.tmz, TMZ1 and TMZ2)
+//   - Tomoz containers (.tmz, TMZ1, TMZ2 and TMZ3)
 //   - DICOM Part 10 files and multi-slice series (.dcm, .dicom, or extensionless DICM)
 //   - NIfTI-1 volumes (.nii and .nii.gz, via Web DecompressionStream)
 //   - NumPy integer arrays (.npy, 2-D, 3-D grayscale, or 4-D RGB)

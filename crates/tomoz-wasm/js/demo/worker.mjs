@@ -114,15 +114,16 @@ function interactiveSlab(volume, profile) {
   return Math.max(minSlab, Math.min(32, volume.depth, target));
 }
 
-function resolveVersion(profile, version, channels) {
-  if (channels === 3 || profile === "turbo") return 2;
-  return version || 2;
+// "turbo" and the other profiles write different versions; no version is the
+// newest one of the profile.
+function resolveVersion(profile, version) {
+  return profile === "turbo" ? 2 : version;
 }
 
-async function encodeSource(id, source, { profile = "turbo", version = 2, returnSource = false } = {}) {
+async function encodeSource(id, source, { profile = "turbo", version = 0, returnSource = false } = {}) {
   const tomoz = await tomozReady;
   const { volume, label, metadata, details, tileOptions = {} } = source;
-  const resolvedVersion = resolveVersion(profile, version, volume.channels ?? 1);
+  const resolvedVersion = resolveVersion(profile, version);
   const slab = tileOptions.slab ?? interactiveSlab(volume, profile);
   const options = {
     ...tileOptions,
@@ -163,7 +164,7 @@ async function encodeSource(id, source, { profile = "turbo", version = 2, return
   return res;
 }
 
-async function parseAndEncode(id, { files, profile = "turbo", version = 2 }) {
+async function parseAndEncode(id, { files, profile = "turbo", version = 0 }) {
   const list = files.map((f) => ({ name: f.name, bytes: new Uint8Array(f.bytes) }));
   if (list.length === 0) throw new Error("no files selected");
   const tomoz = await tomozReady;
@@ -280,7 +281,7 @@ function download() {
 const handlers = {
   parseAndEncode: (id, args) => parseAndEncode(id, args),
   encodeVolume: (id, { source, profile, version }) => encodeSource(id, source, { profile, version, returnSource: false }),
-  phantom: (id, { profile = "turbo", version = 2 } = {}) =>
+  phantom: (id, { profile = "turbo", version = 0 } = {}) =>
     encodeSource(
       id,
       {

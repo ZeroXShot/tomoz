@@ -135,7 +135,8 @@ describe("conformance", async () => {
       if (profile === "turbo") {
         assert.equal(info.predictor, "turbo");
       } else {
-        const models = doc.profiles?.[profile] ?? { model_2d: doc.model_2d, model_3d: doc.model_3d };
+        const profiles = version === 3 ? doc.profiles_v3 : doc.profiles;
+        const models = profiles?.[profile] ?? { model_2d: doc.model_2d, model_3d: doc.model_3d };
         assert.equal(info.model2d, models.model_2d);
         assert.equal(info.model3d, models.model_3d);
       }
@@ -180,20 +181,22 @@ describe("api", () => {
     assert.deepEqual(Array.from(tomoz.decode(container).data), [1]);
   });
 
-  test("supports turbo, fast, balanced and max profiles (TMZ2 default + TMZ1 opt-in)", () => {
+  test("supports turbo, fast, balanced and max profiles (newest version by default, older ones opt-in)", () => {
     const volume = phantom({ depth: 4, height: 24, width: 24, bits: 12, signed: true, seed: 11, noise: 40, step: 1 });
     const ids = new Set();
     for (const profile of ["fast", "balanced", "max"]) {
       const container = tomoz.encode(volume, { profile });
       const info = tomoz.info(container);
-      assert.equal(info.version, 2);
+      assert.equal(info.version, 3);
       assert.equal(info.predictor, "neural");
       ids.add(`${info.model2d}:${info.model3d}`);
       assert.deepEqual(tomoz.decode(container).data, volume.data);
 
-      const legacy = tomoz.encode(volume, { profile, version: 1 });
-      assert.equal(tomoz.info(legacy).version, 1);
-      assert.deepEqual(tomoz.decode(legacy).data, volume.data);
+      for (const version of [1, 2]) {
+        const older = tomoz.encode(volume, { profile, version });
+        assert.equal(tomoz.info(older).version, version);
+        assert.deepEqual(tomoz.decode(older).data, volume.data);
+      }
     }
     assert.equal(ids.size, 3);
 
@@ -205,6 +208,7 @@ describe("api", () => {
     assert.deepEqual(tomoz.decode(turbo, { slices: [2, 4] }).data, volume.data.subarray(2 * 24 * 24));
 
     assert.throws(() => tomoz.encode(volume, { profile: "unknown" }), RangeError);
+    assert.throws(() => tomoz.encode(volume, { version: 4 }), RangeError);
   });
 
   test("zero-copy pinned Container handle (open/info/decode/bytes/close)", () => {
@@ -213,7 +217,7 @@ describe("api", () => {
     const handle = tomoz.open(encoded);
     assert.equal(handle.byteLength, encoded.byteLength);
     assert.equal(handle.closed, false);
-    assert.equal(handle.info().version, 2);
+    assert.equal(handle.info().version, 3);
     assert.deepEqual(handle.bytes(), encoded);
     assert.deepEqual(handle.decode().data, volume.data);
     assert.deepEqual(handle.decode({ slices: [2, 4] }).data, volume.data.subarray(2 * 24 * 24, 4 * 24 * 24));

@@ -291,7 +291,7 @@ export class Tomoz {
    * @param {{ depth: number, height: number, width: number, bits: number,
    *   signed?: boolean, channels?: 1 | 3, data: ArrayLike<number> }} volume
    * @param {{ slab?: number, stripe?: number, packing?: boolean,
-   *   profile?: "turbo" | "fast" | "balanced" | "max", version?: 1 | 2,
+   *   profile?: "turbo" | "fast" | "balanced" | "max", version?: 1 | 2 | 3,
    *   metadata?: BufferSource }} [options]
    * @returns {Uint8Array}
    */
@@ -303,8 +303,8 @@ export class Tomoz {
     if (channels !== 1 && channels !== 3) {
       throw new RangeError(`channels must be 1 or 3, got ${channels}`);
     }
-    if (version !== 0 && version !== 1 && version !== 2) {
-      throw new RangeError(`version must be 1 or 2, got ${version}`);
+    if (![0, 1, 2, 3].includes(version)) {
+      throw new RangeError(`version must be 1, 2 or 3, got ${version}`);
     }
     const profileCode = PROFILE_CODES[String(profile).toLowerCase()];
     if (profileCode === undefined) {

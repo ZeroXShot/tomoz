@@ -3,8 +3,8 @@ export class TomozError extends Error {}
 
 /** The header of a container, as returned by {@link Tomoz.info}. */
 export interface Info {
-  /** Container format version (`1` = TMZ1, `2` = TMZ2). */
-  version: 1 | 2;
+  /** Container format version (`1` = TMZ1, `2` = TMZ2, `3` = TMZ3). */
+  version: 1 | 2 | 3;
   depth: number;
   height: number;
   width: number;
@@ -80,8 +80,12 @@ export interface EncodeOptions {
   packing?: boolean;
   /** Built-in predictor profile (default `"balanced"`). */
   profile?: Profile;
-  /** Container format version (`2` = TMZ2 default, `1` = legacy TMZ1 for grayscale neural profiles). */
-  version?: 1 | 2;
+  /**
+   * Container format version. By default the newest of the profile: `3`
+   * (TMZ3), or `2` (TMZ2) for `"turbo"`. The other profiles also write `2`
+   * and, for grayscale volumes, `1` (TMZ1), for older readers.
+   */
+  version?: 1 | 2 | 3;
   /** Optional opaque metadata bytes (e.g. `b"nifti1\0\0"` header envelope). */
   metadata?: BufferSource;
 }

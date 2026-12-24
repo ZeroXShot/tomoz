@@ -278,12 +278,12 @@ footer a { color: var(--ink); }
       <button type="button" id="phantom">Sample CT</button>
     </div>
     <p class="hint">Drop a .tmz, .nii, .nii.gz, .npy, single/multiple .dcm slices, or an entire DICOM folder on the page. Supports grayscale and lossless RGB.</p>
-    <span class="field-label">Compression profile (TMZ2)</span>
+    <span class="field-label">Compression profile</span>
     <div class="segmented" role="group" aria-label="Compression profile">
       <button type="button" data-profile="turbo" data-version="2" aria-pressed="true">Turbo</button>
-      <button type="button" data-profile="fast" data-version="2" aria-pressed="false">Fast</button>
-      <button type="button" data-profile="balanced" data-version="2" aria-pressed="false">Balanced</button>
-      <button type="button" data-profile="max" data-version="2" aria-pressed="false">Max</button>
+      <button type="button" data-profile="fast" data-version="3" aria-pressed="false">Fast</button>
+      <button type="button" data-profile="balanced" data-version="3" aria-pressed="false">Balanced</button>
+      <button type="button" data-profile="max" data-version="3" aria-pressed="false">Max</button>
     </div>
     <p class="status"><canvas id="status-lamp" width="16" height="16"></canvas><span id="status"></span></p>
     <div id="status-progress" class="progress indeterminate" hidden role="progressbar" aria-label="Working">
