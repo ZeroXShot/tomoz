@@ -4,7 +4,8 @@ How much smaller does Tomoz make real medical images than the lossless codecs
 already used with DICOM, on data its models have never seen, and at what
 speed? This page describes the protocol and the results; the raw numbers are
 in [`eval/tz1/`](../eval/tz1/) (`results.csv` per volume and codec,
-`summary.json`, `summary.md`).
+`summary.json`, `summary.md`; `profiles.csv` and `profiles-v2.csv` per volume
+and profile).
 
 ## Data
 
@@ -54,7 +55,82 @@ Vendors in bold never appear in training. Samples are the stored values
   see the samples shifted to start at zero, as Tomoz does; Tomoz additionally
   applies histogram packing when fewer than 75 % of the shifted span is used.
 
-## Results
+## Results of `TMZ3`
+
+The `fast`, `balanced` and `max` profiles write `TMZ3` containers since Tomoz
+0.6, with networks of the TZ2 family trained on the same 81 volumes as before.
+These are the 37 test series, coded once with the final networks; none of them
+took part in a choice. Every container was decoded and compared. Mean bits per
+sample, with `TMZ2` (0.5) before the arrow:
+
+| Profile | CT (12) | MR (9) | PET (6) | 2-D (10) | All (37) | Mean change | Series that shrink | Least and most |
+|---|---|---|---|---|---|---|---|---|
+| `fast` | 4.278 → **4.083** | 5.135 → **4.829** | 3.286 → **3.138** | 4.800 → **4.664** | 4.467 → **4.268** | −4.6 % [−5.3, −3.9] | 37/37 | −2.2 % … −9.6 % |
+| `balanced` | 4.143 → **3.997** | 5.034 → **4.767** | 3.213 → **3.099** | 4.758 → **4.644** | 4.375 → **4.214** | −3.9 % [−4.6, −3.3] | 37/37 | −1.8 % … −9.5 % |
+| `max` | 4.097 → **3.974** | 4.995 → **4.753** | 3.200 → **3.092** | 4.749 → **4.651** | 4.346 → **4.203** | −3.5 % [−4.1, −3.0] | 37/37 | −1.5 % … −8.9 % |
+| `turbo` | 4.411 | 5.309 | 3.399 | 4.823 | – | same bytes | – | – |
+
+The new `balanced` is smaller than the former `max` on all 37 series (−3.2 %),
+and the new `fast` than the former `balanced` on 36 (−2.5 %). On 2-D images
+`max` gains nothing over `balanced`.
+
+Mean saving over the classical codecs, its 95 % interval and on how many series
+Tomoz is smaller:
+
+| | CT (12) | MR (9) | PET (6) | 2-D (10) | All (37) |
+|---|---|---|---|---|---|
+| `fast` over JPEG-XL e7 | 6.6 % [5.0, 8.4] · 12 | 7.7 % [5.0, 10.3] · 9 | 13.3 % [10.0, 17.2] · 6 | 2.3 % [1.7, 3.0] · 10 | 6.8 % [5.3, 8.4] · 37 |
+| `balanced` over JPEG-XL e7 | 8.5 % [6.9, 10.4] · 12 | 8.9 % [6.4, 11.6] · 9 | 14.7 % [11.1, 19.3] · 6 | 3.1 % [2.6, 3.6] · 10 | 8.2 % [6.6, 9.8] · 37 |
+| `max` over JPEG-XL e7 | 9.1 % [7.5, 10.9] · 12 | 9.3 % [6.7, 12.1] · 9 | 14.7 % [11.3, 19.1] · 6 | 3.0 % [2.5, 3.5] · 10 | 8.4 % [6.9, 10.2] · 37 |
+| `balanced` over JPEG-LS | 13.2 % [11.2, 15.3] · 12 | 16.5 % [11.1, 22.6] · 9 | 26.4 % [21.7, 32.3] · 6 | 4.6 % [3.4, 5.8] · 10 | 13.8 % [11.0, 16.8] · 37 |
+| `balanced` over JPEG 2000 | 15.8 % [13.5, 18.3] · 12 | 16.7 % [12.7, 20.7] · 9 | 28.2 % [24.2, 33.7] · 6 | 4.9 % [4.2, 6.1] · 10 | 15.1 % [12.3, 18.0] · 37 |
+| `balanced` over HTJ2K | 21.2 % [18.9, 23.7] · 12 | 20.9 % [16.9, 24.9] · 9 | 31.2 % [27.1, 36.5] · 6 | 9.6 % [8.3, 11.2] · 10 | 19.6 % [16.9, 22.4] · 37 |
+
+**Speed**, encoding / decoding in MB/s (2 bytes per sample), 0.5.0 before the
+arrow. Means of six test series (`ct-stageii-colorectal-ct-0ee4c387`,
+`mr-prostate-mri-us-biopsy-0012f287`, `mr-qin-breast-00c21a2d`,
+`pt-psma-pet-ct-lesions-00dbf2c2`, `dx-covid-19-ar-00544d3d` and
+`mg-cmmd-00548254`), medians of 3 runs (5 with four threads) in which both
+versions took turns, on a Neoverse-N1 with 4 cores. They are not the series of
+the table of 0.5 further down.
+
+| Profile | 1 thread | Gain | 4 threads | Gain |
+|---|---|---|---|---|
+| `turbo` (`TMZ2`) | 67.9 / 83.6 → 70.8 / 88.9 | +4 % / +7 % | 169 / 201 → 184 / 211 | +9 % / +5 % |
+| `fast` (`TMZ3`) | 30.0 / 33.1 → 38.3 / 43.3 | +32 % / +37 % | 77.8 / 89.4 → 105 / 113 | +37 % / +34 % |
+| `balanced` (`TMZ3`) | 18.4 / 19.6 → 22.0 / 23.7 | +23 % / +25 % | 52.6 / 55.3 → 64.3 / 66.0 | +24 % / +25 % |
+| `max` (`TMZ3`) | 10.6 / 11.0 → 11.9 / 12.5 | +14 % / +16 % | 29.5 / 31.5 → 35.3 / 35.7 | +18 % / +16 % |
+
+Gains are geometric means over the series. The same version measured twice
+differs in these means by 0.2 % at most with one thread and 2.6 % with four. Writing `TMZ2`
+(`--v2`), whose bytes are those of 0.5.0, gains 21–28 % with `fast` and
+`balanced` and 16 % with `max` on one thread.
+
+- **The exception:** `fast` decodes the mammogram, two thirds of which are a flat
+  background, 7 % slower than 0.5.0 (4 % with four threads). With `--v2` it
+  is 14 % faster, for 2.7 % more bytes.
+- **WebAssembly** (Node.js, a CT and an MR series): `fast` ×1.32 / ×1.38,
+  `balanced` ×1.77 / ×1.83, `max` ×2.04 / ×2.08.
+- **x86-64** was not timed, for lack of a machine. Instructions per sample,
+  counted in an emulator with AVX2, encoding / decoding: `fast` 1100 / 1057 →
+  756 / 769, `balanced` 2073 / 2029 → 1729 / 1739, `max` 4119 / 4075 → 3773 /
+  3785. `turbo` executes more, 322 / 270 → 342 / 299: it computes what it used
+  to guess with branches, which is faster on the Neoverse-N1 and remains to
+  be checked on x86-64.
+- **Peak memory** of the command line tool on an 83.9 MB CT
+  (`ct-cptac-pda-00d2a916`), which now reads and writes files piece by piece:
+  `turbo` 98.4 / 94.7 → **30.3 / 21.9 MiB** with one thread and 103.9 / 98.0 →
+  30.3 / 22.0 with four; `balanced` 98.3 / 94.6 → **35.8 / 23.5 MiB** and 106.1 /
+  99.9 → 35.2 / 23.4. It still grows somewhat with the volume: 56 / 34 MiB for a
+  CT of 180 MB with `balanced` and four threads.
+- **Random access:** 8 slices of a 139-slice CT coded in slabs of 8 take 48 ms
+  with `turbo`, 95 ms with `fast`, 188 ms with `balanced` and 373 ms with `max`
+  on one core.
+
+The CHAOS and MosMedData cohorts, JPEG-XL e9 per series and the RGB benchmarks
+below have not been measured with `TMZ3`.
+
+## Results of 0.1–0.5 (`TMZ1` and `TMZ2`)
 
 Mean bits per sample (lower is better), Tomoz's mean saving and its 95 %
 confidence interval:
@@ -103,7 +179,7 @@ intervals:
 All neural profiles (`fast`, `balanced`, `max`) are trained on the same 81 TCIA
 training volumes, none of which belongs to a test collection; `turbo` uses an
 analytical 3-D gradient-blended predictor (with NE-blended MED on 2-D slices)
-with no neural weights. Since Tomoz 0.5, all four profiles write enhanced
+with no neural weights. In Tomoz 0.5 all four profiles write enhanced
 `TMZ2` containers by default, strictly improving mean rate over legacy `TMZ1`
 on every modality and cohort while decoding 11–32 % faster. Every round-trip
 across all 102 series (37 TCIA, 20 CHAOS CT, 45 MosMedData CT-3) is verified
@@ -117,7 +193,7 @@ bytes/sample):
 | **`turbo`** (`TMZ2`) | 4.411 | 5.309 | 3.399 | 4.823 | 4.449 | 4.991 | **61.2 / 90.0 MB/s** | **119.9 / 207.9 MB/s** |
 | **`fast`** (`TMZ2`) | 4.278 | 5.135 | 3.286 | 4.800 | 4.309 | 4.837 | 28.5 / 33.7 MB/s | 65.7 / 85.6 MB/s |
 | **`balanced`** (`TMZ1`, legacy ref.) | 4.166 | 5.052 | 3.218 | 4.772 | 4.158 | 4.760 | 17.0 / 17.3 MB/s | 40.7 / 44.1 MB/s |
-| **`balanced`** (`TMZ2`, default) | 4.143 | 5.035 | 3.213 | 4.758 | 4.136 | 4.735 | 18.6 / 20.5 MB/s | 43.8 / 52.8 MB/s |
+| **`balanced`** (`TMZ2`, default in 0.5) | 4.143 | 5.035 | 3.213 | 4.758 | 4.136 | 4.735 | 18.6 / 20.5 MB/s | 43.8 / 52.8 MB/s |
 | **`max`** (`TMZ2`) | **4.097** | **4.995** | **3.200** | **4.749** | **4.097** | **4.680** (43/45 vs JXL e7) | 11.1 / 11.7 MB/s | 27.4 / 30.5 MB/s |
 | JPEG-XL e7 (ref.) | 4.366 | 5.201 | 3.597 | 4.788 | 4.560 | 4.713 | 3.4 / 25.7 MB/s | – |
 | JPEG-XL e9 (ref.) | 4.297 | 5.169 | 3.581 | 4.825 | 4.487 | 4.673 | 0.8 / 25.6 MB/s | – |
@@ -147,6 +223,10 @@ on **25/27** TCIA volumes and **20/20** CHAOS series, and JPEG-LS on
 series and **6/10** 2-D images, and beats HTJ2K on all **102/102** series.
 
 ## Reading the results
+
+These remarks are about the results of `TMZ1` and `TMZ2`. With `TMZ3` every
+neural profile is smaller than JPEG-XL e7 on every test series, 2-D images and
+the two small prostate series included.
 
 - **Volumes are where Tomoz wins.** Against the strongest classical codec,
   JPEG-XL at effort 7, Tomoz is 4.6 % smaller on CT, 3.5 % on MR and 10.8 % on
@@ -216,12 +296,13 @@ The evaluation needs the Tomoz Python bindings (`maturin develop --release`
 in `crates/tomoz-python`). It resumes where it stopped if interrupted. Sizes
 are deterministic and reproduce exactly; times depend on the machine.
 
-The profile table's TCIA columns:
+The sizes of every profile on the TCIA series, with `TMZ3` and with `TMZ2`:
 
 ```sh
 uv run tomoz-lab profiles --data ../data/tz1 --out ../eval/tz1/profiles.csv
+uv run tomoz-lab profiles --data ../data/tz1 --out ../eval/tz1/profiles-v2.csv --version 2
 ```
 
 writes the size and SHA-256 of every container and prints the mean bits per
-sample of each profile per group; the file in the repository must come out
+sample of each profile per group; the files in the repository must come out
 identical.

@@ -7,6 +7,41 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`TMZ3` containers and the TZ2 family of models**, the default of the `fast`,
+  `balanced` and `max` profiles. The networks also see the errors of the
+  predictions around, their output layer sees the inputs, and encoders move that
+  layer in 16 learned directions to suit each tile (about 18 bytes per tile; no
+  cost for decoders). Statistics have more contexts, merged where that saves
+  bits, and zeros have a flag. Over `TMZ2`, on the 37 test series:
+  - `fast` −4.6 %, `balanced` −3.9 % and `max` −3.5 % on average, and smaller on
+    37/37 series with each. The new `balanced` is smaller than the former
+    `max` on 37/37.
+  - All three are smaller than JPEG-XL e7 on 37/37 series, 2-D images included
+    (`balanced` −8.2 %).
+- Models in `TZM2` files; `tomoz-lab train-tz2`, `golden --family tz2` and
+  `profiles --version`.
+- `--v2` (CLI), `version=2` (Python) and `{ version: 2 }` (JavaScript) write the
+  `TMZ2` containers that Tomoz 0.5 reads.
+
+### Changed
+
+- **Tomoz 0.5 and earlier cannot read `TMZ3`.** Archives, the gateway and the
+  bindings write it by default too, except with `turbo`. Every earlier container
+  still decodes.
+- **The CLI encodes and decodes files piece by piece**: on an 83.9 MB CT the peak
+  memory goes from 98–106 to 30–36 MiB encoding and from 95–100 to 22–24 MiB
+  decoding.
+- **Faster, with the same bytes** (all 148 `TMZ2` containers of
+  `eval/tz1/profiles-v2.csv`): on one Neoverse-N1 core `turbo` encodes 4 % and
+  decodes 7 % faster, `fast` 24 / 28 %, `balanced` 21 / 23 % and `max` 16 / 16 %.
+  In WebAssembly `fast` gains a third, `balanced` 80 % and `max` is twice as fast.
+- With `TMZ3` the neural profiles are 14–32 % faster than 0.5.0 encoding and
+  16–37 % decoding, on average on one core. One case is slower: `fast` decodes
+  8-bit mammograms with a large flat background 7 % slower; `--v2` avoids it.
+
+
 ## [0.5.0] - 2026-12-18
 
 ### Changed
