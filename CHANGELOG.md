@@ -20,6 +20,9 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
     `max` on 37/37.
   - All three are smaller than JPEG-XL e7 on 37/37 series, 2-D images included
     (`balanced` −8.2 %).
+  - On two further CT benchmarks, CHAOS and MosMedData, `balanced` files shrink
+    by 5.0 % and 3.3 % and are smaller than those of JPEG-XL e9 on 65/65 series,
+    including the thick slices of MosMedData, where `TMZ1` lost to it.
 - Models in `TZM2` files; `tomoz-lab train-tz2`, `golden --family tz2` and
   `profiles --version`.
 - `--v2` (CLI), `version=2` (Python) and `{ version: 2 }` (JavaScript) write the

@@ -63,7 +63,8 @@ layer to suit each tile, which costs decoders nothing
 ([ADR 0007](docs/decisions/0007-adapted-networks.md)). Over 0.5 every one of the 37
 series shrinks with each of the three profiles, by 3.5–4.6 % on average, while
 they encode and decode 14–37 % faster on one core. All three are smaller than
-JPEG-XL e7 on all 37 series. `turbo` still writes `TMZ2`, with the same bytes as
+JPEG-XL e7 on all 37 series, and also on the 65 of two public CT benchmarks (CHAOS
+and MosMedData), where `balanced` beats JPEG-XL e9 on every one. `turbo` still writes `TMZ2`, with the same bytes as
 0.5. The command line tool no longer holds the volume in memory: at most 36 MiB to
 encode and 24 MiB to decode an 83.9 MB CT, 56 and 34 MiB for one of 180 MB. `TMZ1` and `TMZ2` can still be
 written (`--v1`, `--v2`), bit for bit as before, and every earlier container

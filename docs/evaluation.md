@@ -127,8 +127,36 @@ differs in these means by 0.2 % at most with one thread and 2.6 % with four. Wri
   with `turbo`, 95 ms with `fast`, 188 ms with `balanced` and 373 ms with `max`
   on one core.
 
-The CHAOS and MosMedData cohorts, JPEG-XL e9 per series and the RGB benchmarks
-below have not been measured with `TMZ3`.
+**Other cohorts.** The 20 CT series of the CHAOS test set and the 45 studies of
+MosMedData CT-3 (8 mm between slices), which played no part in the design
+either. Mean bits per sample with `TMZ2` → `TMZ3`, and mean saving of `TMZ3`,
+with its 95 % interval and the number of series that are smaller:
+
+| | CHAOS | over `TMZ2` | over JPEG-XL e7 | over JPEG-XL e9 |
+|---|---|---|---|---|
+| `fast` | 4.309 → **4.056** | 6.0 % · 20/20 | 11.0 % [9.7, 12.2] · 20/20 | 9.6 % [8.4, 10.7] · 20/20 |
+| `balanced` | 4.136 → **3.931** | 5.0 % · 20/20 | 13.6 % [11.9, 15.3] · 20/20 | 12.2 % [10.7, 13.7] · 20/20 |
+| `max` | 4.097 → **3.955** | 3.6 % · 19/20 | 13.2 % [11.7, 14.6] · 20/20 | 11.8 % [10.5, 13.1] · 20/20 |
+
+| | MosMedData | over `TMZ2` | over JPEG-XL e7 | over JPEG-XL e9 |
+|---|---|---|---|---|
+| `fast` | 4.837 → **4.642** | 4.1 % · 45/45 | 1.5 % [1.4, 1.7] · 45/45 | 0.6 % [0.5, 0.8] · 42/45 |
+| `balanced` | 4.735 → **4.579** | 3.3 % · 45/45 | 2.9 % [2.7, 3.0] · 45/45 | 2.0 % [1.9, 2.1] · 45/45 |
+| `max` | 4.680 → **4.558** | 2.7 % · 45/45 | 3.3 % [3.2, 3.5] · 45/45 | 2.5 % [2.4, 2.6] · 45/45 |
+
+One of these 195 files grows: a CHAOS series with `max`, by 0.2 %. On CHAOS `max`
+is behind `balanced`, as on 2-D images.
+
+**What adapting the network contributes.** Moving the output layer to suit each
+tile saves 1.9 % (`fast`) and 1.3 % (`balanced`, `max`) on the 37 TCIA series,
+measured with the same networks and coder; the rest of the gain comes from the new
+inputs and statistics. With `balanced` it saves up to 6.3 % (a PET series), does
+nothing on two series whose tiles are too small to be adapted, and costs 0.005 %
+on one.
+
+**RGB.** On the two synthetic images described below, `balanced` goes from 4.71 to
+4.42 and from 2.86 to 2.70 bits per sample (JPEG-XL e7: 4.68 and 2.76; JPEG-LS:
+4.70 and 2.82).
 
 ## Results of 0.1–0.5 (`TMZ1` and `TMZ2`)
 
