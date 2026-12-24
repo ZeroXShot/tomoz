@@ -61,6 +61,10 @@ to crates.io (token in the `crates-io` environment), wheels and sdist to PyPI
 and the package to npm (both by trusted publishing), the container image to
 GitHub Container Registry, and a GitHub release with the CLI binaries.
 
+Nothing is published until every binary, wheel and package is built. If a job
+fails or GitHub finds no runner for it (macOS ones are scarce at times), use
+"Re-run failed jobs" on the run: the tag stays and the rest continues.
+
 ## Data
 
 Never commit medical images, even public ones: datasets are downloaded by

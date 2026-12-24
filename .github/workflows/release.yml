@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+# Nothing is published until every binary, wheel and package is built, so that a
+# failed build cannot leave a version on some registries only. If a job fails
+# or finds no runner, use "Re-run failed jobs": what is published is skipped.
 jobs:
   version:
     name: Tag matches the package versions
@@ -86,7 +89,7 @@ jobs:
 
   pypi:
     name: Publish to PyPI
-    needs: [wheels, sdist]
+    needs: [binaries, wheels, sdist, npm]
     runs-on: ubuntu-latest
     # Trusted publishing: PyPI accepts this workflow's OpenID Connect token,
     # so no API token is stored in the repository.
@@ -128,7 +131,7 @@ jobs:
 
   crates:
     name: Publish to crates.io
-    needs: [binaries]
+    needs: [binaries, wheels, sdist, npm]
     runs-on: ubuntu-latest
     environment: crates-io
     steps:
@@ -151,7 +154,7 @@ jobs:
 
   npm-publish:
     name: Publish to npm
-    needs: [npm]
+    needs: [binaries, wheels, sdist, npm]
     runs-on: ubuntu-latest
     environment: npm
     # Trusted publishing (OpenID Connect) and a provenance statement; no
@@ -185,6 +188,7 @@ jobs:
 
   image:
     name: Container image
+    needs: [binaries, wheels, sdist, npm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -213,7 +217,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [binaries, wheels, npm]
+    needs: [binaries, wheels, sdist, npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
