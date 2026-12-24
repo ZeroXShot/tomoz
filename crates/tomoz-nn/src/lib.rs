@@ -9,7 +9,9 @@
 //! * weights and activations are 8-bit, accumulators 32-bit;
 //! * hidden layers requantise with a rounding right shift and clamp to
 //!   `[0, 127]` (a clipped ReLU);
-//! * the output layer returns raw 32-bit accumulators.
+//! * the output layer returns raw 32-bit accumulators. It may also see the
+//!   inputs of the network, placed after the activations of the last hidden
+//!   layer.
 //!
 //! [`Network::new`] checks that no accumulator can overflow for any input, so
 //! every kernel computes the same function. Kernels for AArch64 (with and
@@ -19,10 +21,18 @@
 //! The binary format of a network ([`Network::from_bytes`]) is part of the
 //! Tomoz model format and is stable.
 
+mod head;
+mod inputs;
 mod kernels;
+mod lanes;
+mod outputs;
 mod transpose;
 
+pub use head::{Left, Limits, Local, Predictions, predict};
+pub use inputs::{INPUTS, InputRows, Scale, inputs_into, log2_8};
 pub use kernels::Kernel;
+pub use lanes::{Four, Lanes, One};
+pub use outputs::{OUTPUTS, Shifts};
 pub use transpose::transpose_16x16_into;
 
 /// Largest number of inputs or outputs of a layer.
@@ -117,6 +127,10 @@ pub struct Network {
     layers: Vec<Layer>,
     packed: Vec<kernels::Packed>,
     kernel: Kernel,
+    /// Whether the output layer also sees the inputs of the network.
+    skip: bool,
+    /// The two parts of such an output layer, for the kernels that use them.
+    split: Option<[kernels::Packed; 2]>,
 }
 
 /// Reusable buffers for [`Network::forward`].
@@ -124,6 +138,7 @@ pub struct Network {
 pub struct Scratch {
     a: Vec<i8>,
     b: Vec<i8>,
+    accumulators: Vec<i32>,
 }
 
 /// Rounds `n` up to a multiple of [`LANES`].
@@ -156,10 +171,37 @@ impl Network {
     ///
     /// As [`Network::new`].
     pub fn with_kernel(layers: Vec<Layer>, kernel: Kernel) -> Result<Self, Error> {
-        validate(&layers)?;
+        let skip = validate(&layers)?;
         let kernel = if kernel.is_available() { kernel } else { Kernel::Scalar };
         let packed = layers.iter().map(|l| kernels::Packed::new(l, kernel)).collect();
-        Ok(Self { layers, packed, kernel })
+        let split = Self::split(&layers, kernel, skip);
+        Ok(Self { layers, packed, kernel, skip, split })
+    }
+
+    /// The same network with another output layer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Network::new`], and [`Error::Shape`] if `output` does not have
+    /// the shape of the layer it replaces.
+    pub fn with_output(&self, output: Layer) -> Result<Self, Error> {
+        let last = self.layers.len() - 1;
+        let old = &self.layers[last];
+        if (output.inputs, output.outputs) != (old.inputs, old.outputs) {
+            return Err(Error::Shape { layer: last, expected: output.inputs, actual: old.inputs });
+        }
+        let mut layers = self.layers.clone();
+        layers[last] = output;
+        validate(&layers)?;
+        let mut packed = self.packed.clone();
+        packed[last] = kernels::Packed::new(&layers[last], self.kernel);
+        let split = Self::split(&layers, self.kernel, self.skip);
+        Ok(Self { layers, packed, split, ..self.clone() })
+    }
+
+    fn split(layers: &[Layer], kernel: Kernel, skip: bool) -> Option<[kernels::Packed; 2]> {
+        let output = layers.last().filter(|_| skip)?;
+        kernels::split(kernel, output, output.inputs - layers[0].inputs)
     }
 
     /// The kernel in use.
@@ -193,6 +235,20 @@ impl Network {
         self.layers[self.layers.len() - 1].outputs
     }
 
+    /// Whether the output layer also sees the inputs of the network.
+    #[must_use]
+    pub fn has_skip(&self) -> bool {
+        self.skip
+    }
+
+    /// Distance between consecutive samples in the output of
+    /// [`Network::activations`]: the inputs of the output layer rounded up to
+    /// [`LANES`].
+    #[must_use]
+    pub fn activation_stride(&self) -> usize {
+        self.packed[self.packed.len() - 1].in_pad
+    }
+
     /// Evaluates the network on `batch` samples.
     ///
     /// `inputs` holds `batch` rows of [`Network::input_stride`] values; the
@@ -212,19 +268,103 @@ impl Network {
             kernels::linear(self.kernel, &self.packed[0], &self.layers[0], inputs, batch, out);
             return;
         }
-        let Scratch { a, b } = scratch;
         let mut start = 0;
         while start < batch {
             let len = (batch - start).min(BATCH_TILE);
             let src = &inputs[start * stride..(start + len) * stride];
             let dst = &mut out[start * outputs..(start + len) * outputs];
-            Self::hidden_into(self.kernel, &self.packed[0], &self.layers[0], src, len, a);
-            for i in 1..n - 1 {
-                Self::hidden_into(self.kernel, &self.packed[i], &self.layers[i], a, len, b);
-                core::mem::swap(a, b);
-            }
-            kernels::linear(self.kernel, &self.packed[n - 1], &self.layers[n - 1], a, len, dst);
+            self.hidden_layers(src, len, scratch);
+            self.append_inputs(src, len, scratch);
+            kernels::linear(self.kernel, &self.packed[n - 1], &self.layers[n - 1], &scratch.a, len, dst);
             start += len;
+        }
+    }
+
+    /// Evaluates a network of [`OUTPUTS`] outputs on `batch` samples like
+    /// [`Network::forward`] and scales the accumulators.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffers are shorter than `batch` rows or the network has
+    /// another number of outputs.
+    pub fn scaled(
+        &self,
+        inputs: &[i8],
+        batch: usize,
+        shifts: &Shifts,
+        scratch: &mut Scratch,
+        out: &mut [[i16; OUTPUTS]],
+    ) {
+        let stride = self.input_stride();
+        assert_eq!(self.outputs(), OUTPUTS, "number of outputs");
+        let tiles = inputs[..batch * stride].chunks(BATCH_TILE * stride);
+        for (src, dst) in tiles.zip(out[..batch].chunks_mut(BATCH_TILE)) {
+            let len = dst.len();
+            if let Some([hidden, seen]) = &self.split {
+                self.hidden_layers(src, len, scratch);
+                if kernels::scaled(self.kernel, [(hidden, &scratch.a), (seen, src)], shifts, dst) {
+                    continue;
+                }
+            }
+            let mut accumulators = core::mem::take(&mut scratch.accumulators);
+            accumulators.resize(BATCH_TILE * OUTPUTS, 0);
+            self.forward(src, len, scratch, &mut accumulators);
+            let (rows, _) = accumulators.as_chunks::<OUTPUTS>();
+            dst.iter_mut().zip(rows).for_each(|(dst, row)| *dst = shifts.apply(row));
+            scratch.accumulators = accumulators;
+        }
+    }
+
+    /// Evaluates everything but the output layer: `out` receives what that
+    /// layer sees of every sample, in rows of [`Network::activation_stride`]
+    /// values padded with zeros.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffers are shorter than `batch` rows.
+    pub fn activations(&self, inputs: &[i8], batch: usize, scratch: &mut Scratch, out: &mut [i8]) {
+        let (stride, seen) = (self.input_stride(), self.activation_stride());
+        assert!(inputs.len() >= batch * stride, "input buffer too short");
+        assert!(out.len() >= batch * seen, "output buffer too short");
+        if self.layers.len() == 1 {
+            out[..batch * seen].copy_from_slice(&inputs[..batch * stride]);
+            return;
+        }
+        let tiles = inputs[..batch * stride].chunks(BATCH_TILE * stride);
+        for (src, dst) in tiles.zip(out[..batch * seen].chunks_mut(BATCH_TILE * seen)) {
+            let len = src.len() / stride;
+            self.hidden_layers(src, len, scratch);
+            self.append_inputs(src, len, scratch);
+            dst.copy_from_slice(&scratch.a[..dst.len()]);
+        }
+    }
+
+    /// Leaves in `scratch.a` the last hidden activations of `len` samples.
+    fn hidden_layers(&self, src: &[i8], len: usize, scratch: &mut Scratch) {
+        let Scratch { a, b, .. } = scratch;
+        Self::hidden_into(self.kernel, &self.packed[0], &self.layers[0], src, len, a);
+        for i in 1..self.layers.len() - 1 {
+            Self::hidden_into(self.kernel, &self.packed[i], &self.layers[i], a, len, b);
+            core::mem::swap(a, b);
+        }
+    }
+
+    /// Adds to the activations in `scratch.a` the inputs of the network, if
+    /// the output layer sees them.
+    fn append_inputs(&self, src: &[i8], len: usize, scratch: &mut Scratch) {
+        if self.skip {
+            let Scratch { a, b, .. } = scratch;
+            let (stride, seen) = (self.input_stride(), self.activation_stride());
+            let hidden = seen - stride;
+            if b.len() < len * seen {
+                b.resize(len * seen, 0);
+            }
+            let rows = a.chunks_exact(hidden).zip(src.chunks_exact(stride));
+            for (dst, (activations, inputs)) in b[..len * seen].chunks_exact_mut(seen).zip(rows) {
+                dst[..hidden].copy_from_slice(activations);
+                dst[hidden..].copy_from_slice(inputs);
+            }
+            core::mem::swap(a, b);
         }
     }
 
@@ -303,32 +443,41 @@ impl Network {
     }
 }
 
-fn validate(layers: &[Layer]) -> Result<(), Error> {
+/// Checks that `layers` form a network; returns whether its output layer
+/// also sees the inputs.
+fn validate(layers: &[Layer]) -> Result<bool, Error> {
     if layers.is_empty() || layers.len() > MAX_LAYERS {
         return Err(Error::LayerCount(layers.len()));
     }
+    let mut skip = false;
     for (i, l) in layers.iter().enumerate() {
         for width in [l.inputs, l.outputs] {
             if width == 0 || width > MAX_WIDTH {
                 return Err(Error::Width { layer: i, width });
             }
         }
+        let last = i + 1 == layers.len();
         if i > 0 && l.inputs != layers[i - 1].outputs {
-            return Err(Error::Shape { layer: i, expected: l.inputs, actual: layers[i - 1].outputs });
+            let before = layers[i - 1].outputs;
+            // The inputs start at a multiple of `LANES`, as if that were
+            // the width of the last hidden layer.
+            skip = last && l.inputs == before + layers[0].inputs && before.is_multiple_of(LANES);
+            if !skip {
+                return Err(Error::Shape { layer: i, expected: l.inputs, actual: before });
+            }
         }
         if l.weights.len() != l.inputs * l.outputs || l.bias.len() != l.outputs {
             return Err(Error::Parameters(i));
         }
-        let last = i + 1 == layers.len();
         if (l.activation == Activation::Linear) != last {
             return Err(Error::Activation(i));
         }
         if l.shift > 24 {
             return Err(Error::Shift { layer: i, shift: l.shift });
         }
-        // Inputs of the first layer span [-128, 127]; hidden activations
+        // Inputs of the network span [-128, 127]; hidden activations
         // [0, 127].
-        let max_input: i64 = if i == 0 { 128 } else { 127 };
+        let max_input: i64 = if i == 0 || skip { 128 } else { 127 };
         for (o, row) in l.weights.chunks(l.inputs).enumerate() {
             let bound = i64::from(l.bias[o]).abs() + row.iter().map(|&w| i64::from(w).abs() * max_input).sum::<i64>();
             if bound > ACC_BOUND {
@@ -336,7 +485,7 @@ fn validate(layers: &[Layer]) -> Result<(), Error> {
             }
         }
     }
-    Ok(())
+    Ok(skip)
 }
 
 struct Reader<'a> {

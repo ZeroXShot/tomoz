@@ -4,7 +4,7 @@
 //! kernels only change the order of additions, which is exact for integers
 //! that cannot overflow (guaranteed by [`crate::Network::new`]).
 
-use crate::{Layer, padded};
+use crate::{LANES, Layer, OUTPUTS, Shifts, padded};
 
 mod scalar;
 
@@ -28,7 +28,14 @@ pub enum Kernel {
     Avx2,
     /// WebAssembly 128-bit SIMD.
     Wasm128,
+    /// WebAssembly 128-bit SIMD with 8-bit multiplications, which only x86
+    /// processors do not have.
+    Wasm128Mul8,
 }
+
+/// Every kernel, the scalar reference first.
+const KERNELS: [Kernel; 6] =
+    [Kernel::Scalar, Kernel::Neon, Kernel::NeonDot, Kernel::Avx2, Kernel::Wasm128, Kernel::Wasm128Mul8];
 
 impl Kernel {
     /// The fastest kernel supported by this machine, unless the environment
@@ -41,13 +48,15 @@ impl Kernel {
         if let Some(k) = forced.filter(|k| k.is_available()) {
             return k;
         }
-        [Self::NeonDot, Self::Neon, Self::Avx2, Self::Wasm128]
-            .into_iter()
-            .find(|k| k.is_available())
-            .unwrap_or(Self::Scalar)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let wasm = if wasm::x86_host() { Self::Wasm128 } else { Self::Wasm128Mul8 };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let wasm = Self::Wasm128;
+        [Self::NeonDot, Self::Neon, Self::Avx2, wasm].into_iter().find(|k| k.is_available()).unwrap_or(Self::Scalar)
     }
 
-    /// Lower-case name: `scalar`, `neon`, `neon-dot`, `avx2` or `wasm128`.
+    /// Lower-case name: `scalar`, `neon`, `neon-dot`, `avx2`, `wasm128` or
+    /// `wasm128-mul8`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -56,13 +65,14 @@ impl Kernel {
             Self::NeonDot => "neon-dot",
             Self::Avx2 => "avx2",
             Self::Wasm128 => "wasm128",
+            Self::Wasm128Mul8 => "wasm128-mul8",
         }
     }
 
     /// The kernel called `name` (see [`Kernel::name`]).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Scalar, Self::Neon, Self::NeonDot, Self::Avx2, Self::Wasm128].into_iter().find(|k| k.name() == name)
+        KERNELS.into_iter().find(|k| k.name() == name)
     }
 
     /// Whether this machine can run the kernel.
@@ -77,7 +87,7 @@ impl Kernel {
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => std::arch::is_x86_feature_detected!("avx2"),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            Self::Wasm128 => true,
+            Self::Wasm128 | Self::Wasm128Mul8 => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -86,10 +96,30 @@ impl Kernel {
     /// Every kernel this machine can run, the scalar reference first.
     #[must_use]
     pub fn available() -> Vec<Self> {
-        [Self::Scalar, Self::Neon, Self::NeonDot, Self::Avx2, Self::Wasm128]
-            .into_iter()
-            .filter(|k| k.is_available())
-            .collect()
+        KERNELS.into_iter().filter(|k| k.is_available()).collect()
+    }
+
+    /// Runs `f` compiled for the instructions of the kernel, as far as the
+    /// compiler can inline it.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        #[cfg(target_arch = "x86_64")]
+        if self == Self::Avx2 && self.is_available() {
+            #[target_feature(enable = "avx2")]
+            fn avx2<R>(f: impl FnOnce() -> R) -> R {
+                f()
+            }
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { avx2(f) };
+        }
+        f()
+    }
+
+    /// The kernel for `layer`: 16 bits hold the sum of two 8-bit products
+    /// unless they are of -128 and -128.
+    fn suited(self, layer: &Layer) -> Self {
+        if self == Self::Wasm128Mul8 && layer.weights.contains(&i8::MIN) { Self::Wasm128 } else { self }
     }
 }
 
@@ -102,11 +132,14 @@ pub(crate) struct Packed {
     pub out_pad: usize,
     /// Biases, `out_pad` of them (zero beyond the real outputs).
     pub bias: Vec<i32>,
-    /// Row-major `out_pad × in_pad` weights (scalar kernel), or 4×4 blocks
-    /// (`NeonDot`).
+    /// Row-major `out_pad × in_pad` weights (scalar kernel), or interleaved
+    /// (`Neon`, `NeonDot`, `Wasm128Mul8`).
     pub w8: Vec<i8>,
-    /// Interleaved 16-bit weights (`Neon`, `Avx2`, `Wasm128`).
+    /// Interleaved 16-bit weights (`Avx2`, `Wasm128`).
     pub w16: Vec<i16>,
+    /// Whether some weight is −128.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub extremes: bool,
 }
 
 impl Packed {
@@ -118,8 +151,9 @@ impl Packed {
         };
         let mut bias = layer.bias.clone();
         bias.resize(out_pad, 0);
-        let mut p = Self { in_pad, out_pad, bias, w8: Vec::new(), w16: Vec::new() };
-        match kernel {
+        let extremes = layer.weights.contains(&i8::MIN);
+        let mut p = Self { in_pad, out_pad, bias, w8: Vec::new(), w16: Vec::new(), extremes };
+        match kernel.suited(layer) {
             Kernel::Scalar => {
                 p.w8 = (0..out_pad).flat_map(|o| (0..in_pad).map(move |i| (o, i))).map(|(o, i)| w(o, i)).collect();
             }
@@ -156,6 +190,15 @@ impl Packed {
                     }
                 }
             }
+            Kernel::Wasm128Mul8 => {
+                // [output block of 8][input pair][8 outputs × 2 inputs]
+                p.w8.reserve(out_pad * in_pad);
+                for o8 in (0..out_pad).step_by(8) {
+                    for i in (0..in_pad).step_by(2) {
+                        p.w8.extend((o8..o8 + 8).flat_map(|o| [w(o, i), w(o, i + 1)]));
+                    }
+                }
+            }
             Kernel::Avx2 | Kernel::Wasm128 => {
                 // [output block of B][input pair][B outputs × 2 inputs]
                 let b = if kernel == Kernel::Avx2 { 8 } else { 4 };
@@ -188,7 +231,7 @@ pub(crate) fn hidden(kernel: Kernel, p: &Packed, layer: &Layer, src: &[i8], batc
         // SAFETY: the kernel is only selected when the CPU supports AVX2.
         Kernel::Avx2 => unsafe { avx2::hidden(p, layer.shift, src, batch, dst) },
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Kernel::Wasm128 => wasm::hidden(p, layer.shift, src, batch, dst),
+        Kernel::Wasm128 | Kernel::Wasm128Mul8 => wasm::hidden(p, layer.shift, src, batch, dst),
         _ => scalar::hidden(p, layer.shift, src, batch, dst),
     }
 }
@@ -209,7 +252,57 @@ pub(crate) fn linear(kernel: Kernel, p: &Packed, layer: &Layer, src: &[i8], batc
         // SAFETY: the kernel is only selected when the CPU supports AVX2.
         Kernel::Avx2 => unsafe { avx2::linear(p, n, src, batch, out) },
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Kernel::Wasm128 => wasm::linear(p, n, src, batch, out),
+        Kernel::Wasm128 | Kernel::Wasm128Mul8 => wasm::linear(p, n, src, batch, out),
         _ => scalar::linear(p, n, src, batch, out),
     }
+}
+
+/// The parts of an output layer of [`OUTPUTS`] outputs that sees two buffers,
+/// `hidden` values from the first one, for the kernels that take both as they
+/// are.
+pub(crate) fn split(kernel: Kernel, layer: &Layer, hidden: usize) -> Option<[Packed; 2]> {
+    let whole = layer.outputs == OUTPUTS && hidden.is_multiple_of(LANES);
+    if !whole
+        || !matches!(kernel, Kernel::Neon | Kernel::NeonDot | Kernel::Avx2 | Kernel::Wasm128 | Kernel::Wasm128Mul8)
+    {
+        return None;
+    }
+    // The same for both parts.
+    let kernel = kernel.suited(layer);
+    let part = |columns: core::ops::Range<usize>| {
+        let rows = layer.weights.chunks(layer.inputs);
+        let weights = rows.flat_map(|row| row[columns.clone()].iter().copied()).collect();
+        Packed::new(&Layer { inputs: columns.len(), weights, ..layer.clone() }, kernel)
+    };
+    Some([part(0..hidden), part(hidden..layer.inputs)])
+}
+
+/// Output layer of [`OUTPUTS`] outputs, scaled, of the samples in `out`. The
+/// inputs of the layer come from two buffers, each with its part of the
+/// weights (see [`split`]); the biases are those of the first part. Returns
+/// whether the kernel has this function.
+#[allow(unsafe_code)]
+#[allow(unused_variables)]
+pub(crate) fn scaled(
+    kernel: Kernel,
+    parts: [(&Packed, &[i8]); 2],
+    shifts: &Shifts,
+    out: &mut [[i16; OUTPUTS]],
+) -> bool {
+    match kernel {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the kernel is only selected when the CPU supports it.
+        Kernel::NeonDot => unsafe { neon::scaled_dot(parts, shifts, out) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: every AArch64 CPU supports it.
+        Kernel::Neon => unsafe { neon::scaled(parts, shifts, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the kernel is only selected when the CPU supports AVX2.
+        Kernel::Avx2 => unsafe { avx2::scaled(parts, shifts, out) },
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        Kernel::Wasm128 | Kernel::Wasm128Mul8 => wasm::scaled(parts, shifts, out),
+        _ => return false,
+    }
+    #[allow(unreachable_code)]
+    true
 }

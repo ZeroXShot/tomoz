@@ -11,7 +11,7 @@
 use core::arch::x86_64::*;
 
 use super::Packed;
-use crate::MAX_WIDTH;
+use crate::{MAX_WIDTH, OUTPUTS, Shifts};
 
 const MAX_PAIRS: usize = MAX_WIDTH / 2;
 
@@ -35,17 +35,23 @@ fn widen_pairs(x: &[i8], out: &mut [i32; MAX_PAIRS]) {
     }
 }
 
-/// Accumulators of the 8 outputs starting at `o8` for one sample.
+/// Biases of the 8 outputs starting at `o8`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn block8(p: &Packed, o8: usize, x: &[i32]) -> __m256i {
+fn bias8(p: &Packed, o8: usize) -> __m256i {
+    let bias = &p.bias[o8..o8 + 8];
+    // SAFETY: `bias` has 8 elements.
+    unsafe { _mm256_loadu_si256(bias.as_ptr().cast()) }
+}
+
+/// Adds to `acc` what a sample gives to the 8 outputs starting at `o8`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn block8(p: &Packed, o8: usize, x: &[i32], mut acc: __m256i) -> __m256i {
     let pairs = p.in_pad / 2;
     let w = &p.w16[o8 * p.in_pad..(o8 + 8) * p.in_pad];
-    let bias = &p.bias[o8..o8 + 8];
-    // SAFETY: `bias` has 8 elements; `w` has `pairs * 16` elements; `x` has at
-    // least `pairs` elements.
+    // SAFETY: `w` has `pairs * 16` elements; `x` has at least `pairs`.
     unsafe {
-        let mut acc = _mm256_loadu_si256(bias.as_ptr().cast());
         let wp = w.as_ptr();
         for (k, &pair) in x[..pairs].iter().enumerate() {
             let wv = _mm256_loadu_si256(wp.add(k * 16).cast());
@@ -55,18 +61,16 @@ fn block8(p: &Packed, o8: usize, x: &[i32]) -> __m256i {
     }
 }
 
-/// Accumulators of the 8 outputs starting at `o8` for 4 samples at once.
+/// Adds to `acc` what 4 samples give to the 8 outputs starting at `o8`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn block8_4(p: &Packed, o8: usize, x: [&[i32]; 4]) -> [__m256i; 4] {
+fn block8_4(p: &Packed, o8: usize, x: [&[i32]; 4], acc: [__m256i; 4]) -> [__m256i; 4] {
     let pairs = p.in_pad / 2;
     let w = &p.w16[o8 * p.in_pad..(o8 + 8) * p.in_pad];
-    let bias = &p.bias[o8..o8 + 8];
-    // SAFETY: `bias` has 8 elements; `w` has `pairs * 16` elements; each `x[s]`
-    // has at least `pairs` elements.
+    // SAFETY: `w` has `pairs * 16` elements; each `x[s]` has at least `pairs`
+    // elements.
     unsafe {
-        let b = _mm256_loadu_si256(bias.as_ptr().cast());
-        let (mut a0, mut a1, mut a2, mut a3) = (b, b, b, b);
+        let [mut a0, mut a1, mut a2, mut a3] = acc;
         let wp = w.as_ptr();
         let [x0, x1, x2, x3] = x;
         for (k, (((&p0, &p1), &p2), &p3)) in x0[..pairs].iter().zip(x1).zip(x2).zip(x3).enumerate() {
@@ -176,8 +180,8 @@ pub(super) unsafe fn hidden(p: &Packed, shift: u8, src: &[i8], batch: usize, dst
         widen_pairs(&src[s * p.in_pad..(s + 1) * p.in_pad], &mut xbuf[0]);
         let y = &mut dst[s * p.out_pad..(s + 1) * p.out_pad];
         for o16 in (0..p.out_pad).step_by(16) {
-            let a0 = block8(p, o16, &xbuf[0]);
-            let a1 = block8(p, o16 + 8, &xbuf[0]);
+            let a0 = block8(p, o16, &xbuf[0], bias8(p, o16));
+            let a1 = block8(p, o16 + 8, &xbuf[0], bias8(p, o16 + 8));
             requantize16(a0, a1, shift, &mut y[o16..o16 + 16]);
         }
     }
@@ -197,7 +201,7 @@ pub(super) unsafe fn linear(p: &Packed, outputs: usize, src: &[i8], batch: usize
         }
         let x = [&xbuf[0][..], &xbuf[1][..], &xbuf[2][..], &xbuf[3][..]];
         for o8 in (0..outputs).step_by(8) {
-            let acc = block8_4(p, o8, x);
+            let acc = block8_4(p, o8, x, [bias8(p, o8); 4]);
             for (i, a) in acc.into_iter().enumerate() {
                 let row = (s + i) * outputs;
                 store_linear(a, &mut out[row + o8..row + outputs]);
@@ -208,7 +212,71 @@ pub(super) unsafe fn linear(p: &Packed, outputs: usize, src: &[i8], batch: usize
         widen_pairs(&src[s * p.in_pad..(s + 1) * p.in_pad], &mut xbuf[0]);
         let y = &mut out[s * outputs..(s + 1) * outputs];
         for o8 in (0..outputs).step_by(8) {
-            store_linear(block8(p, o8, &xbuf[0]), &mut y[o8..]);
+            store_linear(block8(p, o8, &xbuf[0], bias8(p, o8)), &mut y[o8..]);
         }
+    }
+}
+
+/// [`Shifts`] in vectors.
+struct Scales {
+    limit: __m256i,
+    left: __m256i,
+    rounding: __m256i,
+    right: __m256i,
+}
+
+impl Scales {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn new(shifts: &Shifts) -> Self {
+        // SAFETY: every array has 8 values.
+        let load = |v: &[i32; OUTPUTS]| unsafe { _mm256_loadu_si256(v.as_ptr().cast()) };
+        let [limit, left, rounding, right] = shifts.parts().map(load);
+        Self { limit, left, rounding, right }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn apply(&self, acc: __m256i, out: &mut [i16; OUTPUTS]) {
+        let least = _mm256_sub_epi32(_mm256_setzero_si256(), self.limit);
+        let v = _mm256_sllv_epi32(_mm256_min_epi32(_mm256_max_epi32(acc, least), self.limit), self.left);
+        let v = _mm256_srav_epi32(_mm256_add_epi32(v, self.rounding), self.right);
+        let packed = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        // SAFETY: `out` is 16 writable bytes.
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), packed) };
+    }
+}
+
+/// See [`super::scaled`].
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn scaled(parts: [(&Packed, &[i8]); 2], shifts: &Shifts, out: &mut [[i16; OUTPUTS]]) {
+    let scales = Scales::new(shifts);
+    let bias = bias8(parts[0].0, 0);
+    let mut xbuf = [[0i32; MAX_PAIRS]; 4];
+    let (fours, rest) = out.as_chunks_mut::<4>();
+    let full = 4 * fours.len();
+    for (s, out) in fours.iter_mut().enumerate() {
+        let mut acc = [bias; 4];
+        for (p, src) in parts {
+            for (i, buf) in xbuf.iter_mut().enumerate() {
+                widen_pairs(&src[(4 * s + i) * p.in_pad..(4 * s + i + 1) * p.in_pad], buf);
+            }
+            acc = block8_4(p, 0, [&xbuf[0][..], &xbuf[1][..], &xbuf[2][..], &xbuf[3][..]], acc);
+        }
+        for (acc, out) in acc.into_iter().zip(out) {
+            scales.apply(acc, out);
+        }
+    }
+    for (s, out) in rest.iter_mut().enumerate() {
+        let mut acc = bias;
+        for (p, src) in parts {
+            widen_pairs(&src[(full + s) * p.in_pad..(full + s + 1) * p.in_pad], &mut xbuf[0]);
+            acc = block8(p, 0, &xbuf[0], acc);
+        }
+        scales.apply(acc, out);
     }
 }

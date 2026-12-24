@@ -1,7 +1,7 @@
 //! Every kernel computes the scalar reference exactly.
 
 use proptest::prelude::*;
-use tomoz_nn::{Activation, Error, Kernel, Layer, Network, Scratch, padded};
+use tomoz_nn::{Activation, Error, Kernel, Layer, Network, Scratch, Shifts, padded};
 
 fn layer(inputs: usize, outputs: usize, shift: u8, last: bool, seed: &mut u64) -> Layer {
     let mut next = || {
@@ -10,7 +10,9 @@ fn layer(inputs: usize, outputs: usize, shift: u8, last: bool, seed: &mut u64) -
         *seed ^= *seed << 17;
         *seed
     };
-    let weights = (0..inputs * outputs).map(|_| (next() % 256) as u8 as i8).collect();
+    // Kernels have a faster way for layers without weights of −128.
+    let least = if next() % 2 == 0 { i8::MIN } else { -i8::MAX };
+    let weights = (0..inputs * outputs).map(|_| ((next() % 256) as u8 as i8).max(least)).collect();
     let bias = (0..outputs).map(|_| (next() % 200_000) as i32 - 100_000).collect();
     Layer {
         inputs,
@@ -153,11 +155,15 @@ proptest! {
 fn extreme_values_are_exact() {
     // Largest weights and inputs everywhere: the accumulator bound is tight
     // but valid, and every kernel must agree.
+    [-128, -127, 127].into_iter().for_each(extreme_weights_are_exact);
+}
+
+fn extreme_weights_are_exact(weight: i8) {
     let inputs_n = 255;
     let l1 = Layer {
         inputs: inputs_n,
         outputs: 20,
-        weights: vec![-128; inputs_n * 20],
+        weights: vec![weight; inputs_n * 20],
         bias: vec![0; 20],
         shift: 8,
         activation: Activation::ClippedRelu,
@@ -170,7 +176,7 @@ fn extreme_values_are_exact() {
         shift: 0,
         activation: Activation::Linear,
     };
-    let reference = Network::with_kernel(vec![l1.clone(), l2.clone()], Kernel::Scalar).unwrap();
+    let reference = Network::with_kernel(vec![l1.clone(), l2.clone()], Kernel::Scalar).expect("valid network");
     let stride = padded(inputs_n);
     for fill in [-128i8, 127, 0] {
         let mut x = vec![0i8; stride * 2];
@@ -179,7 +185,7 @@ fn extreme_values_are_exact() {
         }
         let expected = run(&reference, &x, 2);
         for kernel in Kernel::available() {
-            let net = Network::with_kernel(vec![l1.clone(), l2.clone()], kernel).unwrap();
+            let net = Network::with_kernel(vec![l1.clone(), l2.clone()], kernel).expect("valid network");
             assert_eq!(run(&net, &x, 2), expected, "{kernel:?}");
         }
     }
@@ -203,4 +209,85 @@ fn validation() {
     let mut bad = ok;
     bad[0].shift = 30;
     assert!(matches!(Network::new(bad).unwrap_err(), Error::Shift { .. }));
+}
+
+/// A network whose output layer also sees the inputs computes, on every
+/// kernel, what its definition says; so do its activations and a copy with
+/// another output layer.
+#[test]
+fn output_layers_may_see_the_inputs() {
+    let naive = |layers: &[Layer], row: &[i8]| -> (Vec<i8>, Vec<i32>) {
+        let apply = |l: &Layer, x: &[i8]| -> Vec<i32> {
+            let sum = |w: &[i8]| w.iter().zip(x).map(|(&w, &x)| i32::from(w) * i32::from(x)).sum::<i32>();
+            l.weights.chunks(l.inputs).zip(&l.bias).map(|(w, b)| sum(w) + b).collect()
+        };
+        let (last, hidden) = layers.split_last().unwrap();
+        let mut x = row.to_vec();
+        for l in hidden {
+            x = apply(l, &x).into_iter().map(|acc| tomoz_nn::requantize(acc, l.shift)).collect();
+        }
+        x.extend_from_slice(row);
+        let out = apply(last, &x);
+        (x, out)
+    };
+    for (t, hidden) in [&[48usize, 48][..], &[96, 96], &[32, 32], &[16], &[20, 16]].iter().enumerate() {
+        for n in [32, 21] {
+            let mut widths = vec![n];
+            widths.extend_from_slice(hidden);
+            widths.push(8);
+            let mut layers = network(&widths, &[7, 9], 0xD1B5_4A32 + t as u64);
+            let mut seed = 77 + t as u64;
+            let seen = hidden[hidden.len() - 1] + n;
+            let last = layers.len() - 1;
+            layers[last] = layer(seen, 8, 0, true, &mut seed);
+            let other = layer(seen, 8, 0, true, &mut seed);
+            for kernel in Kernel::available() {
+                let net = Network::with_kernel(layers.clone(), kernel).unwrap();
+                assert!(net.has_skip());
+                let refitted = net.with_output(other.clone()).unwrap();
+                for batch in [1, 5, 64, 70, 131] {
+                    let x = inputs(n, net.input_stride(), batch, (t * 100 + batch) as u64);
+                    let (out, out2) = (run(&net, &x, batch), run(&refitted, &x, batch));
+                    for (net, out) in [(&net, &out), (&refitted, &out2)] {
+                        let mut scaled = vec![[0i16; 8]; batch];
+                        let shifts = Shifts::new([12, 5, 1, 0, -3, 9, 24, 6]).unwrap();
+                        net.scaled(&x, batch, &shifts, &mut Scratch::default(), &mut scaled);
+                        for (got, acc) in scaled.iter().zip(out.as_chunks::<8>().0) {
+                            assert_eq!(got, &shifts.apply(acc), "{kernel:?} {widths:?} batch {batch}");
+                        }
+                    }
+                    let mut activations = vec![0i8; batch * net.activation_stride()];
+                    net.activations(&x, batch, &mut Scratch::default(), &mut activations);
+                    for s in 0..batch {
+                        let row = &x[s * net.input_stride()..][..n];
+                        let (a, expected) = naive(&layers, row);
+                        assert_eq!(out[s * 8..][..8], expected, "{kernel:?} {widths:?} sample {s} of {batch}");
+                        let got = &activations[s * net.activation_stride()..][..net.activation_stride()];
+                        assert_eq!(got[..seen], a[..], "{kernel:?} {widths:?} activations");
+                        assert!(got[seen..].iter().all(|&v| v == 0));
+                        let mut replaced = layers.clone();
+                        replaced[last] = other.clone();
+                        assert_eq!(out2[s * 8..][..8], naive(&replaced, row).1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The inputs start at a multiple of 16: other hidden widths are rejected,
+/// and so are output layers of another shape.
+#[test]
+fn shapes_of_output_layers_are_checked() {
+    let mut seed = 5;
+    let hidden = |n: usize, seed: &mut u64| layer(32, n, 7, false, seed);
+    let odd = vec![hidden(20, &mut seed), layer(52, 8, 0, true, &mut seed)];
+    assert_eq!(Network::new(odd).unwrap_err(), Error::Shape { layer: 1, expected: 52, actual: 20 });
+    let net = Network::new(vec![hidden(16, &mut seed), layer(48, 8, 0, true, &mut seed)]).unwrap();
+    assert!(net.with_output(layer(16, 8, 0, true, &mut seed)).is_err());
+    let plain = Network::new(vec![hidden(16, &mut seed), layer(16, 8, 0, true, &mut seed)]).unwrap();
+    assert!(!plain.has_skip());
+    let bytes = net.to_bytes();
+    let (back, used) = Network::from_bytes(&bytes).unwrap();
+    assert!(back.has_skip() && used == bytes.len() && back.layers() == net.layers());
 }

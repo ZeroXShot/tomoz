@@ -14,8 +14,10 @@ pub fn transpose_16x16_into(src: &[[i8; 16]; 16], dst: &mut [i8], dst_stride: us
     assert!(dst_stride >= 16 && dst.len() >= 15 * dst_stride + 16, "transpose destination too short");
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Advanced SIMD is part of the AArch64 baseline; bounds asserted above.
-        unsafe { transpose_neon(src, dst.as_mut_ptr(), dst_stride) };
+        use core::arch::aarch64::vld1q_s8;
+        // SAFETY: Advanced SIMD is part of the AArch64 baseline; every row of
+        // `src` has 16 bytes; bounds asserted above.
+        unsafe { transpose_neon(&src.each_ref().map(|r| vld1q_s8(r.as_ptr())), dst.as_mut_ptr(), dst_stride) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -26,7 +28,9 @@ pub fn transpose_16x16_into(src: &[[i8; 16]; 16], dst: &mut [i8], dst_stride: us
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        transpose_wasm(src, dst, dst_stride);
+        use core::arch::wasm32::v128_load;
+        // SAFETY: every row of `src` has 16 bytes; bounds asserted above.
+        unsafe { transpose_wasm(&src.each_ref().map(|r| v128_load(r.as_ptr().cast())), dst.as_mut_ptr(), dst_stride) };
         return;
     }
     #[allow(unreachable_code)]
@@ -43,15 +47,16 @@ fn transpose_scalar(src: &[[i8; 16]; 16], dst: &mut [i8], dst_stride: usize) {
     }
 }
 
+/// # Safety
+///
+/// `dst` must be valid for 16 rows of 16 bytes at stride `dst_stride`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn transpose_neon(src: &[[i8; 16]; 16], dst: *mut i8, dst_stride: usize) {
+pub(crate) unsafe fn transpose_neon(r: &[core::arch::aarch64::int8x16_t; 16], dst: *mut i8, dst_stride: usize) {
     use core::arch::aarch64::*;
-    // SAFETY: `src` is 16×16 readable bytes; `dst` has 16 rows of 16 writable
-    // bytes at stride `dst_stride`.
+    // SAFETY: guaranteed by the caller.
     unsafe {
-        let r: [int8x16_t; 16] = core::array::from_fn(|i| vld1q_s8(src[i].as_ptr()));
         // Pass 1: 2×2 byte transpose.
         let mut a = [r[0]; 16];
         for p in 0..8 {
@@ -127,14 +132,15 @@ unsafe fn transpose_sse2(src: &[[i8; 16]; 16], dst: *mut i8, dst_stride: usize) 
     }
 }
 
+/// # Safety
+///
+/// `dst` must be valid for 16 rows of 16 bytes at stride `dst_stride`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
-fn transpose_wasm(src: &[[i8; 16]; 16], dst: &mut [i8], dst_stride: usize) {
+pub(crate) unsafe fn transpose_wasm(r: &[core::arch::wasm32::v128; 16], dst: *mut i8, dst_stride: usize) {
     use core::arch::wasm32::*;
-    // SAFETY: `src` is 16×16 readable bytes; `dst` has 16 rows of 16 writable
-    // bytes at stride `dst_stride`.
+    // SAFETY: guaranteed by the caller.
     unsafe {
-        let r: [v128; 16] = core::array::from_fn(|i| v128_load(src[i].as_ptr().cast()));
         let mut a = [r[0]; 16];
         for p in 0..8 {
             a[2 * p] =
@@ -156,10 +162,9 @@ fn transpose_wasm(src: &[[i8; 16]; 16], dst: &mut [i8], dst_stride: usize) {
                 c[8 * h + j + 4] = i32x4_shuffle::<1, 5, 3, 7>(b[8 * h + j], b[8 * h + j + 4]);
             }
         }
-        let dp = dst.as_mut_ptr();
         for j in 0..8 {
-            v128_store(dp.add(j * dst_stride).cast(), i64x2_shuffle::<0, 2>(c[j], c[j + 8]));
-            v128_store(dp.add((j + 8) * dst_stride).cast(), i64x2_shuffle::<1, 3>(c[j], c[j + 8]));
+            v128_store(dst.add(j * dst_stride).cast(), i64x2_shuffle::<0, 2>(c[j], c[j + 8]));
+            v128_store(dst.add((j + 8) * dst_stride).cast(), i64x2_shuffle::<1, 3>(c[j], c[j + 8]));
         }
     }
 }
