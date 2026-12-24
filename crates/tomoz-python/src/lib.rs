@@ -19,7 +19,7 @@ struct PyModels {
 
 #[pymethods]
 impl PyModels {
-    /// Loads models from TZM1 files given as bytes.
+    /// Loads models from model files (`TZM1` or `TZM2`) given as bytes.
     #[new]
     fn new(model_2d: &[u8], model_3d: &[u8]) -> PyResult<Self> {
         let two_d = Model::from_bytes(model_2d).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -70,7 +70,8 @@ fn encode_options(
         opts.version = match v {
             1 => FormatVersion::V1,
             2 => FormatVersion::V2,
-            _ => return Err(PyValueError::new_err(format!("unsupported container version {v} (expected 1 or 2)"))),
+            3 => FormatVersion::V3,
+            _ => return Err(PyValueError::new_err(format!("unsupported container version {v} (expected 1, 2 or 3)"))),
         };
     }
     Ok(opts)
@@ -184,8 +185,9 @@ fn to_array<'py>(py: Python<'py>, v: Volume) -> PyResult<Bound<'py, PyAny>> {
 /// `bits` declares the significant bits (default: the width of the dtype);
 /// `metadata` is stored verbatim in the container; `profile` selects a
 /// built-in predictor (`"turbo"`, `"fast"`, `"balanced"` or `"max"`);
-/// `version` selects `2` (`TMZ2`, default since 0.5) or `1` (legacy `TMZ1`,
-/// grayscale neural profiles only).
+/// `version` selects an older container than the default (`3`, `TMZ3`): `2`
+/// (`TMZ2`, what `"turbo"` always writes) or `1` (`TMZ1`, only for grayscale
+/// volumes and not for `"turbo"`).
 #[pyfunction]
 #[pyo3(signature = (array, *, bits=None, slab=32, stripe=512, packing=true, metadata=None, profile="balanced", models=None, threads=None, version=None, rgb=false))]
 #[allow(clippy::too_many_arguments)]

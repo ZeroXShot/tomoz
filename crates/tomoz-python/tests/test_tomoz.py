@@ -50,22 +50,25 @@ def test_profiles():
     v = (np.arange(4 * 24 * 24) % 4096).astype(np.uint16).reshape(4, 24, 24)
     seen = set()
     for profile in ("fast", "balanced", "max"):
-        # Default container version is TMZ2 (v2) across all profiles.
+        # The neural profiles write the newest version, TMZ3, by default.
         data = tomoz.encode(v, profile=profile)
         info = tomoz.info(data)
-        assert info["version"] == 2
+        assert info["version"] == 3
         assert info["predictor"] == "neural"
         assert info["channels"] == 1
         seen.add((info["model_2d"], info["model_3d"]))
         assert np.array_equal(tomoz.decode(data), v)
         assert tomoz.builtin_models(profile=profile)["3d"] == tomoz.builtin_models(profile)["3d"]
-        # Explicit legacy TMZ1 opt-in stays supported and bit-exact.
-        v1 = tomoz.encode(v, profile=profile, version=1)
-        info_v1 = tomoz.info(v1)
-        assert info_v1["version"] == 1
-        assert info_v1["predictor"] == "neural"
-        assert np.array_equal(tomoz.decode(v1), v)
+        # The older ones stay available.
+        for version in (1, 2):
+            older = tomoz.encode(v, profile=profile, version=version)
+            info = tomoz.info(older)
+            assert info["version"] == version
+            assert info["predictor"] == "neural"
+            assert np.array_equal(tomoz.decode(older), v)
     assert len(seen) == 3
+    with pytest.raises(ValueError):
+        tomoz.encode(v, version=4)
     # TMZ2 turbo
     turbo = tomoz.encode(v, profile="turbo")
     tinfo = tomoz.info(turbo)
@@ -79,10 +82,10 @@ def test_profiles():
 def test_rgb_ycocgr_and_16bit_roundtrip():
     rng = np.random.default_rng(7)
     rgb8 = rng.integers(0, 256, size=(4, 20, 28, 3), dtype=np.uint8)
-    for profile in ("turbo", "fast"):
+    for profile, version in (("turbo", 2), ("fast", 3)):
         data = tomoz.encode(rgb8, slab=2, profile=profile)
         info = tomoz.info(data)
-        assert info["version"] == 2
+        assert info["version"] == version
         assert info["channels"] == 3
         assert info["color_transform"] == "ycocg-r"
         assert info["shape"] == (4, 20, 28, 3)

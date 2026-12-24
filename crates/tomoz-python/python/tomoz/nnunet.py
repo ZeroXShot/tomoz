@@ -523,9 +523,9 @@ def main(argv: list[str] | None = None) -> int:
     ver_grp.add_argument(
         "--v1",
         action="store_true",
-        help="write legacy TMZ1 containers (neural grayscale only)",
+        help="write TMZ1 containers, for older readers (neural profiles only)",
     )
-    ver_grp.add_argument("--v2", action="store_true", help="write TMZ2 containers (default since 0.5)")
+    ver_grp.add_argument("--v2", action="store_true", help="write TMZ2 containers, for readers older than 0.6")
     p_conv.add_argument("--threads", type=int, default=None, help="worker threads")
     p_conv.add_argument("--no-verify", action="store_true", help="skip round-trip verification")
     p_conv.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty destination")
