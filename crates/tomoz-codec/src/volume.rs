@@ -12,12 +12,20 @@ pub const MAX_BITS: u8 = 16;
 
 /// 16-bit sample type (`u16` for unsigned volumes, `i16` for signed volumes).
 pub(crate) trait Sample: Copy + Send + Sync + Default {
+    /// Smallest value of the type.
+    const MIN: i32;
     fn to_i32(self) -> i32;
     fn from_i32(v: i32) -> Self;
     fn to_le_bytes(self) -> [u8; 2];
+    /// The sample with the given 16-bit pattern.
+    fn from_bits(bits: u16) -> Self;
+    /// 16-bit pattern, two's complement if signed.
+    fn to_bits(self) -> u16;
 }
 
 impl Sample for u16 {
+    const MIN: i32 = 0;
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -31,10 +39,22 @@ impl Sample for u16 {
     #[inline(always)]
     fn to_le_bytes(self) -> [u8; 2] {
         self.to_le_bytes()
+    }
+
+    #[inline(always)]
+    fn from_bits(bits: u16) -> Self {
+        bits
+    }
+
+    #[inline(always)]
+    fn to_bits(self) -> u16 {
+        self
     }
 }
 
 impl Sample for i16 {
+    const MIN: i32 = i16::MIN as i32;
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -48,6 +68,16 @@ impl Sample for i16 {
     #[inline(always)]
     fn to_le_bytes(self) -> [u8; 2] {
         self.to_le_bytes()
+    }
+
+    #[inline(always)]
+    fn from_bits(bits: u16) -> Self {
+        bits.cast_signed()
+    }
+
+    #[inline(always)]
+    fn to_bits(self) -> u16 {
+        self.cast_unsigned()
     }
 }
 
@@ -459,47 +489,71 @@ pub(crate) struct Mapping {
     pub table: Option<Vec<i32>>,
 }
 
-impl Mapping {
-    pub(crate) fn analyze_slice<S: Sample + Ord>(samples: &[S], allow_packing: bool) -> Self {
-        let Some(&first) = samples.first() else {
-            return Self { offset: 0, max_mapped: 0, table: None };
-        };
-        let (mut lo_s, mut hi_s) = (first, first);
-        for &v in &samples[1..] {
-            lo_s = lo_s.min(v);
-            hi_s = hi_s.max(v);
-        }
-        let lo = lo_s.to_i32();
-        let hi = hi_s.to_i32();
-        let span = (hi - lo) as usize;
-        if !allow_packing || span < 64 {
-            return Self { offset: lo, max_mapped: span as i32, table: None };
-        }
-        // `MAX_BITS == 16` bounds `span <= 65535`, so a 1025-word stack bitset
-        // (8.2 KiB) tracks every possible value with zero heap allocation.
-        debug_assert!(span <= 65535);
-        let words = (span >> 6) + 1;
-        let mut bits = [0u64; 1025];
+/// The values a volume uses.
+///
+/// Marking a value is a single store, so scanning costs less than half a
+/// nanosecond per sample; several workers can scan parts of a volume and
+/// merge their sets.
+pub(crate) struct ValueSet {
+    /// One flag per 16-bit pattern.
+    seen: Box<[u8; 1 << 16]>,
+}
+
+impl ValueSet {
+    pub(crate) fn new() -> Self {
+        Self { seen: vec![0; 1 << 16].into_boxed_slice().try_into().expect("65536 flags") }
+    }
+
+    pub(crate) fn add<S: Sample>(&mut self, samples: &[S]) {
         for &v in samples {
-            let d = (v.to_i32() - lo) as usize;
-            bits[d >> 6] |= 1u64 << (d & 63);
+            self.seen[usize::from(v.to_bits())] = 1;
         }
-        let distinct: usize = bits[..words].iter().map(|w| w.count_ones() as usize).sum();
-        if distinct * 4 < (span + 1) * 3 {
-            let mut table = Vec::with_capacity(distinct);
-            for (w_idx, &word) in bits[..words].iter().enumerate() {
-                let mut w = word;
-                let base = (w_idx << 6) as i32;
-                while w != 0 {
-                    let tz = w.trailing_zeros() as i32;
-                    table.push(base + tz);
-                    w &= w - 1;
-                }
+    }
+
+    /// Whether every sample of `words` (16-bit patterns) has a value of the set.
+    pub(crate) fn contains(&self, words: &[u16]) -> bool {
+        words.iter().fold(1, |all, &w| all & self.seen[usize::from(w)]) == 1
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (a, b) in self.seen.iter_mut().zip(other.seen.iter()) {
+            *a |= b;
+        }
+    }
+
+    /// Values present in increasing order, for samples of type `S`.
+    fn values<S: Sample>(&self) -> impl DoubleEndedIterator<Item = i32> {
+        let (lo, hi) = (S::MIN, S::MIN + (1 << 16) - 1);
+        (lo..=hi).filter(|&v| self.seen[usize::from(v as u16)] != 0)
+    }
+
+    /// Smallest and largest value present.
+    pub(crate) fn range<S: Sample>(&self) -> Option<(i32, i32)> {
+        Some((self.values::<S>().next()?, self.values::<S>().next_back()?))
+    }
+
+    /// The mapping of a volume of samples of type `S` with these values.
+    pub(crate) fn mapping<S: Sample>(&self, allow_packing: bool) -> Mapping {
+        let Some((lo, hi)) = self.range::<S>() else {
+            return Mapping { offset: 0, max_mapped: 0, table: None };
+        };
+        let span = hi - lo;
+        if allow_packing && span >= 64 {
+            let distinct = self.values::<S>().count();
+            if distinct * 4 < (span as usize + 1) * 3 {
+                let table = self.values::<S>().map(|v| v - lo).collect();
+                return Mapping { offset: lo, max_mapped: distinct as i32 - 1, table: Some(table) };
             }
-            Self { offset: lo, max_mapped: distinct as i32 - 1, table: Some(table) }
-        } else {
-            Self { offset: lo, max_mapped: span as i32, table: None }
         }
+        Mapping { offset: lo, max_mapped: span, table: None }
+    }
+}
+
+impl Mapping {
+    pub(crate) fn analyze_slice<S: Sample>(samples: &[S], allow_packing: bool) -> Self {
+        let mut values = ValueSet::new();
+        values.add(samples);
+        values.mapping::<S>(allow_packing)
     }
 
     pub(crate) fn analyze_storage(storage: &Storage, allow_packing: bool) -> Self {

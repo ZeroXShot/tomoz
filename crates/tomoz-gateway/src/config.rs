@@ -80,11 +80,11 @@ pub enum AuthMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionProfile {
-    /// Analytical 3-D `TMZ2` predictor + 4-way rANS for maximum throughput.
+    /// Analytical 3-D predictor (`TMZ2`) for maximum throughput.
     Turbo,
     /// Lightweight neural predictor for high throughput.
     Fast,
-    /// Default TZ1 predictor (`48×48` MLP).
+    /// Default neural predictor.
     #[default]
     Balanced,
     /// Higher-capacity predictor for maximum compression.
@@ -122,9 +122,9 @@ pub struct CompactionConfig {
     /// cheaper; larger ones compress slightly better).
     pub slab: u16,
     /// Built-in predictor profile (`turbo`, `fast`, `balanced` or `max`).
-    /// Since Tomoz 0.5, compacted archives use `TMZ2` containers by default
-    /// (requiring Tomoz 0.5 or later to read; all earlier `TMZ1`/`TMZ2`
-    /// archives remain transparently readable).
+    /// Archives compacted with a neural profile contain `TMZ3` volumes since
+    /// Tomoz 0.6, which is also the oldest version that reads them; archives
+    /// of earlier versions remain readable.
     pub profile: CompactionProfile,
 }
 

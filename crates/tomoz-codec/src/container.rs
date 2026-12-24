@@ -1,18 +1,19 @@
-//! The `.tmz` volume container (`TMZ1` v1 and `TMZ2` v2).
+//! The `.tmz` volume container (`TMZ1` v1, `TMZ2` v2 and `TMZ3` v3).
 //!
 //! ```text
 //! offset  size  field
 //!      0     4  magic: 0x89 'T' 'M' 'Z'
-//!      4     2  format version (1 = TMZ1, 2 = TMZ2)
+//!      4     2  format version (1 = TMZ1, 2 = TMZ2, 3 = TMZ3)
 //!      6     2  flags (bit 0: histogram packing on plane 0, bit 1: metadata)
 //!      8     4  depth
 //!     12     4  height
 //!     16     4  width
 //!     20     1  bits per sample
 //!     21     1  signed (0 or 1)
-//!     22     1  v1: reserved (0); v2: channels (1 = grayscale, 3 = RGB)
+//!     22     1  v1: reserved (0); v2, v3: channels (1 = grayscale, 3 = RGB)
 //!     23     1  v1: reserved (0); v2: coding_mode (bit 0: 0=neural/1=turbo,
-//!               bit 1: 0=none/1=YCoCg-R, bit 2: 0=v0.4/1=v0.5 enhanced)
+//!               bit 1: 0=none/1=YCoCg-R, bit 2: 0=v0.4/1=v0.5 enhanced);
+//!               v3: bit 1 as in v2, the others 0
 //!     24     4  offset (i32): value of mapped zero (plane 0)
 //!     28     4  largest mapped value (plane 0)
 //!     32     2  slab depth (slices per tile)
@@ -24,8 +25,9 @@
 //!     76    32  SHA-256 of the samples (16-bit little endian)
 //!    108     4  length of plane-0 packing table (0 without packing)
 //!    112     n  plane-0 packing table
-//!      .     .  (v2 with channels == 3 only) for planes 1 and 2:
-//!               offset (i32), max_mapped (i32), packing_len (u32), packing bytes
+//!      .     .  (v2 and v3 with channels == 3 only) for planes 1 and 2:
+//!               offset (i32), max_mapped (i32), packing_len (u32) and packing
+//!               bytes
 //!      .     4  length of the application metadata (0 without)
 //!      .     m  application metadata (opaque to the codec)
 //!      .  20×t  tile table: offset (u64, from the end of the header),
@@ -40,13 +42,16 @@
 
 use crate::Error;
 use crate::color::ColorTransform;
-use crate::model::ModelId;
+use crate::model::{Family, ModelId};
+use crate::source::EncodedTile;
 use crate::tile_v2::Predictor;
 
 pub(crate) const MAGIC: [u8; 4] = [0x89, b'T', b'M', b'Z'];
 pub(crate) const VERSION_V1: u16 = 1;
 pub(crate) const VERSION_V2: u16 = 2;
-const FIXED: usize = 44;
+pub(crate) const VERSION_V3: u16 = 3;
+/// Bytes of the header before its variable part.
+pub(crate) const FIXED: usize = 44;
 const FLAG_PACKED: u16 = 1;
 const FLAG_METADATA: u16 = 2;
 const KNOWN_FLAGS: u16 = FLAG_PACKED | FLAG_METADATA;
@@ -54,25 +59,39 @@ const KNOWN_FLAGS: u16 = FLAG_PACKED | FLAG_METADATA;
 pub(crate) const MODE_ENHANCED_V2: u8 = 0x04;
 
 /// Container format version.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FormatVersion {
     /// `TMZ1` (version 1): legacy adaptive range coder, 100 % compatible with
     /// Tomoz 0.1–0.4 for grayscale neural profiles.
     V1,
-    /// `TMZ2` (version 2, default since 0.5): 4-way interleaved rANS + 64-bit
+    /// `TMZ2` (version 2, default of 0.5): 4-way interleaved rANS + 64-bit
     /// raw bypass + 4-strip column parallelism, supporting both neural and
     /// analytical `Turbo` predictors and lossless RGB (`YCoCg-R`).
-    #[default]
     V2,
+    /// `TMZ3` (version 3, default since 0.6): networks that also see how wrong
+    /// the predictions around a sample were and adapt to every tile, and a
+    /// finer entropy coder, in the strips of `TMZ2`.
+    #[default]
+    V3,
 }
 
 impl FormatVersion {
-    /// Numeric wire version (`1` or `2`).
+    /// Numeric wire version (`1`, `2` or `3`).
     #[must_use]
     pub const fn as_u16(self) -> u16 {
         match self {
             Self::V1 => VERSION_V1,
             Self::V2 => VERSION_V2,
+            Self::V3 => VERSION_V3,
+        }
+    }
+
+    /// Generation of the neural models that code this version.
+    #[must_use]
+    pub const fn family(self) -> Family {
+        match self {
+            Self::V1 | Self::V2 => Family::Tz1,
+            Self::V3 => Family::Tz2,
         }
     }
 }
@@ -88,7 +107,7 @@ pub const DEFAULT_MAX_SAMPLES: u64 = 1 << 30;
 /// decodes every container those versions wrote.
 pub const TRUSTED_MAX_SAMPLES: u64 = 1 << 34;
 
-/// Value-mapping metadata for an extra color plane (planes 1 and 2 in RGB `TMZ2`).
+/// What the header says of a color plane but the first one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlaneHeader {
     pub offset: i32,
@@ -108,7 +127,7 @@ pub(crate) struct TileEntry {
 /// Decoded container header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// Format version (`1` for `TMZ1`, `2` for `TMZ2`).
+    /// Format version (`1` for `TMZ1`, `2` for `TMZ2`, `3` for `TMZ3`).
     pub version: u16,
     /// Number of slices.
     pub depth: u32,
@@ -118,8 +137,8 @@ pub struct Header {
     pub width: u32,
     /// Samples per voxel (`1` for grayscale, `3` for RGB).
     pub channels: u8,
-    /// Predictor family (`Neural` for `TMZ1` and neural `TMZ2`, `Turbo` for
-    /// analytical `TMZ2`).
+    /// Predictor family (`Turbo` for analytical `TMZ2`, `Neural` for the
+    /// other containers).
     pub predictor: Predictor,
     /// Reversible color transform applied to 3-channel RGB volumes.
     pub color_transform: ColorTransform,
@@ -151,6 +170,15 @@ pub struct Header {
     pub(crate) tiles: Vec<TileEntry>,
     /// Total header length; tile offsets start here.
     pub header_len: usize,
+}
+
+impl TileEntry {
+    /// The entry of `tile` stored `offset` bytes after the header.
+    pub(crate) fn new(offset: u64, tile: &EncodedTile) -> Result<Self, Error> {
+        let length =
+            u32::try_from(tile.stream.len()).map_err(|_| Error::InvalidVolume("tile larger than 4 GiB".into()))?;
+        Ok(Self { offset, length, stream_crc: crc32c::crc32c(&tile.stream), samples_crc: tile.samples_crc })
+    }
 }
 
 fn plane_value_range(bits: u8, signed: bool, color: ColorTransform, plane_idx: usize) -> (i32, i32) {
@@ -195,10 +223,15 @@ impl Header {
         self.tiles.iter().map(|t| u64::from(t.length)).sum()
     }
 
-    pub(crate) fn write(&self) -> Vec<u8> {
+    /// Length of the serialised header with `tiles` tiles.
+    pub(crate) fn written_len(&self, tiles: usize) -> usize {
+        let first_len = 4 + self.packing.len();
         let extra_len: usize = self.extra_planes.iter().map(|p| 12 + p.packing.len()).sum();
-        let variable =
-            16 + 16 + 32 + 4 + self.packing.len() + extra_len + 4 + self.metadata.len() + 20 * self.tiles.len() + 4;
+        FIXED + 16 + 16 + 32 + first_len + extra_len + 4 + self.metadata.len() + 20 * tiles + 4
+    }
+
+    pub(crate) fn write(&self) -> Vec<u8> {
+        let variable = self.written_len(self.tiles.len()) - FIXED;
         let mut out = Vec::with_capacity(FIXED + variable);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&self.version.to_le_bytes());
@@ -208,13 +241,14 @@ impl Header {
         for v in [self.depth, self.height, self.width] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        let (b22, b23) = if self.version == VERSION_V1 {
-            (0u8, 0u8)
-        } else {
-            let mode = self.predictor.code()
-                | (self.color_transform.code() << 1)
-                | if self.enhanced_v2 { MODE_ENHANCED_V2 } else { 0 };
-            (self.channels, mode)
+        let color = self.color_transform.code() << 1;
+        let (b22, b23) = match self.version {
+            VERSION_V1 => (0, 0),
+            VERSION_V2 => {
+                let enhanced = if self.enhanced_v2 { MODE_ENHANCED_V2 } else { 0 };
+                (self.channels, self.predictor.code() | color | enhanced)
+            }
+            _ => (self.channels, color),
         };
         out.extend_from_slice(&[self.bits, u8::from(self.signed), b22, b23]);
         out.extend_from_slice(&self.offset.to_le_bytes());
@@ -226,16 +260,17 @@ impl Header {
         out.extend_from_slice(&self.model_2d.0);
         out.extend_from_slice(&self.model_3d.0);
         out.extend_from_slice(&self.sha256);
-        out.extend_from_slice(&(self.packing.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.packing);
+        let part = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        };
+        part(&mut out, &self.packing);
         for p in &self.extra_planes {
             out.extend_from_slice(&p.offset.to_le_bytes());
             out.extend_from_slice(&p.max_mapped.to_le_bytes());
-            out.extend_from_slice(&(p.packing.len() as u32).to_le_bytes());
-            out.extend_from_slice(&p.packing);
+            part(&mut out, &p.packing);
         }
-        out.extend_from_slice(&(self.metadata.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.metadata);
+        part(&mut out, &self.metadata);
         for t in &self.tiles {
             out.extend_from_slice(&t.offset.to_le_bytes());
             out.extend_from_slice(&t.length.to_le_bytes());
@@ -260,7 +295,7 @@ impl Header {
         }
         let mut r = Reader { bytes, pos: 4 };
         let version = r.u16()?;
-        if version != VERSION_V1 && version != VERSION_V2 {
+        if !(VERSION_V1..=VERSION_V3).contains(&version) {
             return Err(Error::Unsupported(format!("container version {version}")));
         }
         let flags = r.u16()?;
@@ -285,8 +320,9 @@ impl Header {
             if b22 != 1 && b22 != 3 {
                 return Err(Error::Corrupt("channel count"));
             }
-            if b23 & !(0x03 | MODE_ENHANCED_V2) != 0 {
-                return Err(Error::Unsupported(format!("TMZ2 coding mode {b23:#04x}")));
+            let known = if version == VERSION_V2 { 0x03 | MODE_ENHANCED_V2 } else { 0x02 };
+            if b23 & !known != 0 {
+                return Err(Error::Unsupported(format!("TMZ{version} coding mode {b23:#04x}")));
             }
             let pred = Predictor::from_code(b23 & 1).ok_or(Error::Corrupt("predictor mode"))?;
             let ct = ColorTransform::from_code((b23 >> 1) & 1).ok_or(Error::Corrupt("color transform"))?;
@@ -341,9 +377,8 @@ impl Header {
         let model_2d = ModelId(id()?);
         let model_3d = ModelId(id()?);
         let sha256: [u8; 32] = r.take(32)?.try_into().map_err(|_| Error::Truncated)?;
-        let packing_len = r.u32()? as usize;
-        let packing = r.take(packing_len)?.to_vec();
-        if (flags & FLAG_PACKED != 0) != (packing_len > 0) {
+        let packing = r.part()?;
+        if (flags & FLAG_PACKED != 0) == packing.is_empty() {
             return Err(Error::Corrupt("packing flag and table disagree"));
         }
         let mut extra_planes = Vec::new();
@@ -356,14 +391,12 @@ impl Header {
                 if p_off < lo || p_max < 0 || i64::from(p_off) + i64::from(p_max) > i64::from(hi) {
                     return Err(Error::Corrupt("color plane value mapping"));
                 }
-                let p_pack_len = r.u32()? as usize;
-                let p_pack = r.take(p_pack_len)?.to_vec();
-                extra_planes.push(PlaneHeader { offset: p_off, max_mapped: p_max, packing: p_pack });
+                let packing = r.part()?;
+                extra_planes.push(PlaneHeader { offset: p_off, max_mapped: p_max, packing });
             }
         }
-        let metadata_len = r.u32()? as usize;
-        let metadata = r.take(metadata_len)?.to_vec();
-        if (flags & FLAG_METADATA != 0) != (metadata_len > 0) {
+        let metadata = r.part()?;
+        if (flags & FLAG_METADATA != 0) == metadata.is_empty() {
             return Err(Error::Corrupt("metadata flag and length disagree"));
         }
         let mut tiles = Vec::with_capacity(tile_count.min(1 << 20));
@@ -422,6 +455,12 @@ impl<'a> Reader<'a> {
         let s = self.bytes.get(self.pos..end).ok_or(Error::Truncated)?;
         self.pos = end;
         Ok(s)
+    }
+
+    /// Bytes preceded by their number.
+    fn part(&mut self) -> Result<Vec<u8>, Error> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.to_vec())
     }
 
     fn u8(&mut self) -> Result<u8, Error> {

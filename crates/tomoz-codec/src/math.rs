@@ -21,11 +21,11 @@ pub fn ilog2_8(x: u64) -> i64 {
 /// Branch-free `8 * log2(x)` for `1 <= x < 2^29`.
 #[inline]
 #[must_use]
-pub(crate) fn ilog2_8_u32(x: u32) -> i64 {
-    debug_assert!((1..(1 << 29)).contains(&x));
+pub(crate) const fn ilog2_8_u32(x: u32) -> i64 {
+    debug_assert!(x >= 1 && x < 1 << 29);
     let e = 31 - x.leading_zeros();
     let m = ((x << 3) >> e) & 7;
-    8 * i64::from(e) + LOG8_MANTISSA[m as usize]
+    8 * e as i64 + LOG8_MANTISSA[m as usize]
 }
 
 /// Piecewise-linear companding of a magnitude in 1/16 units to `[0, 127]`:

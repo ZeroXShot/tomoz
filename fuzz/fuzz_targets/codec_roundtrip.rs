@@ -4,7 +4,9 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use tomoz_codec::{DecodeOptions, EncodeOptions, ModelSet, Volume, decode, encode, value_range};
+use tomoz_codec::{
+    DecodeOptions, EncodeOptions, FormatVersion, ModelSet, Profile, Volume, decode, encode, value_range,
+};
 
 #[derive(Debug)]
 struct Case {
@@ -12,6 +14,7 @@ struct Case {
     slab: u16,
     stripe: u16,
     packing: bool,
+    version: FormatVersion,
 }
 
 impl<'a> Arbitrary<'a> for Case {
@@ -36,16 +39,23 @@ impl<'a> Arbitrary<'a> for Case {
         }
         let volume =
             Volume::new(depth, height, width, bits, signed, samples).map_err(|_| arbitrary::Error::IncorrectFormat)?;
-        Ok(Self { volume, slab: u.int_in_range(1..=4)?, stripe: u.int_in_range(1..=16)?, packing: u.arbitrary()? })
+        Ok(Self {
+            volume,
+            slab: u.int_in_range(1..=4)?,
+            stripe: u.int_in_range(1..=16)?,
+            packing: u.arbitrary()?,
+            version: *u.choose(&[FormatVersion::V1, FormatVersion::V2, FormatVersion::V3])?,
+        })
     }
 }
 
 fuzz_target!(|case: Case| {
-    let models = ModelSet::builtin();
+    let models = ModelSet::for_version(Profile::Balanced, case.version);
     let options = EncodeOptions {
         slab: case.slab,
         stripe: case.stripe,
         packing: case.packing,
+        version: case.version,
         threads: Some(1),
         ..EncodeOptions::with_models(models.clone())
     };

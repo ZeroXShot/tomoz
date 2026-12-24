@@ -17,6 +17,7 @@ use crate::Error;
 use crate::context::{Plane, RowBatch, RowContext, head, near, pixel_context, row_context};
 use crate::math::{ilog2_8_u32, median3};
 use crate::model::{FLAT_CONTEXTS, Model, ModelKind, ModelSet, OUTPUTS, TOKEN_CONTEXTS, TOKENS};
+use crate::source::{EncodedTile, TileSource, crc_of_samples};
 use crate::tile::TileGeom;
 use crate::volume::Sample;
 
@@ -534,12 +535,11 @@ impl<'a> BlockStreams<'a> {
     }
 }
 
-/// Encodes one `TMZ2` tile using either [`Predictor::Turbo`] or [`Predictor::Neural`].
+/// Encodes one `TMZ2` tile using either [`Predictor::Turbo`] or [`Predictor::Neural`],
+/// asking `source` for one slice at a time.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode<S: Sample>(
-    samples: &[S],
-    vol_height: usize,
-    vol_width: usize,
+    source: &mut impl TileSource<S>,
     geom: TileGeom,
     offset: i32,
     rank: Option<&[i32]>,
@@ -547,21 +547,17 @@ pub(crate) fn encode<S: Sample>(
     models: Option<&ModelSet>,
     max_value: i64,
     enhanced: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<EncodedTile, Error> {
     match (predictor, enhanced) {
-        (Predictor::Turbo, true) => {
-            encode_turbo::<S, true>(samples, vol_height, vol_width, geom, offset, rank, max_value)
-        }
-        (Predictor::Turbo, false) => {
-            encode_turbo::<S, false>(samples, vol_height, vol_width, geom, offset, rank, max_value)
-        }
+        (Predictor::Turbo, true) => encode_turbo::<S, _, true>(source, geom, offset, rank, max_value),
+        (Predictor::Turbo, false) => encode_turbo::<S, _, false>(source, geom, offset, rank, max_value),
         (Predictor::Neural, true) => {
             let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
-            encode_neural::<S, true>(samples, vol_height, vol_width, geom, offset, rank, models, max_value)
+            encode_neural::<S, _, true>(source, geom, offset, rank, models, max_value)
         }
         (Predictor::Neural, false) => {
             let models = models.ok_or(Error::Corrupt("missing neural models for TMZ2 neural tile"))?;
-            encode_neural::<S, false>(samples, vol_height, vol_width, geom, offset, rank, models, max_value)
+            encode_neural::<S, _, false>(source, geom, offset, rank, models, max_value)
         }
     }
 }
@@ -591,20 +587,8 @@ pub(crate) fn decode_rows_with(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_at<S: Sample>(
-    samples: &[S],
-    vol_height: usize,
-    vol_width: usize,
-    geom: TileGeom,
-    offset: i32,
-    rank: Option<&[i32]>,
-    z: usize,
-    y: usize,
-    x: usize,
-) -> i32 {
-    let raw = samples[((geom.z0 + z) * vol_height + (geom.y0 + y)) * vol_width + x].to_i32();
-    let shifted = raw - offset;
+fn map_sample<S: Sample>(raw: S, offset: i32, rank: Option<&[i32]>) -> i32 {
+    let shifted = raw.to_i32() - offset;
     match rank {
         None => shifted,
         Some(r) => r[shifted as usize],
@@ -643,20 +627,19 @@ fn turbo_predict_3d(wv: i32, nv: i32, nwv: i32, p0: i32, pw: i32, far: TurboFar,
 // Turbo (3-D gradient-blended analytical predictor + 4-lane rANS)
 // =========================================================================
 
-fn encode_turbo<S: Sample, const ENHANCED: bool>(
-    samples: &[S],
-    vol_height: usize,
-    vol_width: usize,
+fn encode_turbo<S: Sample, T: TileSource<S>, const ENHANCED: bool>(
+    source: &mut T,
     geom: TileGeom,
     offset: i32,
     rank: Option<&[i32]>,
     max_value: i64,
-) -> Result<Vec<u8>, Error> {
+) -> Result<EncodedTile, Error> {
     let (w, h) = (geom.width, geom.height);
     let num_lanes = if w >= MIN_PARALLEL_WIDTH { LANES } else { 1 };
     let strip = if num_lanes == LANES { w / LANES } else { w };
     let block_slices = choose_block_slices(geom);
-    let t0 = sample_at(samples, vol_height, vol_width, geom, offset, rank, 0, 0, 0);
+    let t0 = map_sample(source.slice(0)?[0], offset, rank);
+    let mut samples_crc = 0u32;
     let mut out = Vec::with_capacity(geom.samples() / 2 + 64);
     out.extend_from_slice(&(t0 as u16).to_le_bytes());
     out.extend_from_slice(&(block_slices as u16).to_le_bytes());
@@ -675,6 +658,8 @@ fn encode_turbo<S: Sample, const ENHANCED: bool>(
         acc.reset();
         for z in z_start..z_end {
             let three_d = z > 0;
+            let slice = source.slice(z)?;
+            samples_crc = crc_of_samples(samples_crc, slice);
             cur.begin(t0);
             for y in 0..h {
                 cur.begin_row(y, t0);
@@ -686,8 +671,7 @@ fn encode_turbo<S: Sample, const ENHANCED: bool>(
                 let yi = y as isize;
                 {
                     let dst = cur.row_slice_mut(y);
-                    let row_start = ((geom.z0 + z) * vol_height + (geom.y0 + y)) * vol_width;
-                    let src = &samples[row_start..row_start + w];
+                    let src = &slice[y * w..(y + 1) * w];
                     match rank {
                         None => {
                             for (slot, &raw) in dst.iter_mut().zip(src) {
@@ -865,7 +849,7 @@ fn encode_turbo<S: Sample, const ENHANCED: bool>(
         acc.flush_into(&mut out);
         z_start = z_end;
     }
-    Ok(out)
+    Ok(EncodedTile { stream: out, samples_crc })
 }
 
 fn decode_turbo<const ENHANCED: bool>(
@@ -1173,22 +1157,20 @@ fn neural_escaped_pred<const ENHANCED: bool>(
     neural_plan::<ENHANCED>(mu16, log_scale8)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_neural<S: Sample, const ENHANCED: bool>(
-    samples: &[S],
-    vol_height: usize,
-    vol_width: usize,
+fn encode_neural<S: Sample, T: TileSource<S>, const ENHANCED: bool>(
+    source: &mut T,
     geom: TileGeom,
     offset: i32,
     rank: Option<&[i32]>,
     models: &ModelSet,
     max_value: i64,
-) -> Result<Vec<u8>, Error> {
+) -> Result<EncodedTile, Error> {
     let (w, h) = (geom.width, geom.height);
     let num_lanes = if w >= MIN_PARALLEL_WIDTH { LANES } else { 1 };
     let strip = if num_lanes == LANES { w / LANES } else { w };
     let block_slices = choose_block_slices(geom);
-    let t0 = sample_at(samples, vol_height, vol_width, geom, offset, rank, 0, 0, 0);
+    let t0 = map_sample(source.slice(0)?[0], offset, rank);
+    let mut samples_crc = 0u32;
     let mut out = Vec::with_capacity(geom.samples() / 2 + 64);
     out.extend_from_slice(&(t0 as u16).to_le_bytes());
     out.extend_from_slice(&(block_slices as u16).to_le_bytes());
@@ -1215,6 +1197,8 @@ fn encode_neural<S: Sample, const ENHANCED: bool>(
                 work.single_in.resize(stride, 0);
             }
             let out_shift = model.out_shift();
+            let slice = source.slice(z)?;
+            samples_crc = crc_of_samples(samples_crc, slice);
             cur.begin(t0);
             for y in 0..h {
                 cur.begin_row(y, t0);
@@ -1233,8 +1217,7 @@ fn encode_neural<S: Sample, const ENHANCED: bool>(
                 let yi = y as isize;
                 {
                     let dst = cur.row_slice_mut(y);
-                    let row_start = ((geom.z0 + z) * vol_height + (geom.y0 + y)) * vol_width;
-                    let src = &samples[row_start..row_start + w];
+                    let src = &slice[y * w..(y + 1) * w];
                     match rank {
                         None => {
                             for (slot, &raw) in dst.iter_mut().zip(src) {
@@ -1259,9 +1242,9 @@ fn encode_neural<S: Sample, const ENHANCED: bool>(
                     let x0 = bases[l];
                     if ENHANCED && l > 0 {
                         // Causal far-context reference estimates for the 3 pixels left of strip l.
-                        west[l] = work.ctx.r[x0 - 1];
-                        ww[l] = work.ctx.r[x0 - 2];
-                        www[l] = work.ctx.r[x0 - 3];
+                        west[l] = i32::from(work.ctx.r[x0 - 1]);
+                        ww[l] = i32::from(work.ctx.r[x0 - 2]);
+                        www[l] = i32::from(work.ctx.r[x0 - 3]);
                     } else {
                         let n0 = i32::from(n_row[x0]);
                         west[l] = n0;
@@ -1380,7 +1363,7 @@ fn encode_neural<S: Sample, const ENHANCED: bool>(
         acc.flush_into(&mut out);
         z_start = z_end;
     }
-    Ok(out)
+    Ok(EncodedTile { stream: out, samples_crc })
 }
 
 fn decode_neural<const ENHANCED: bool>(
@@ -1460,9 +1443,9 @@ fn decode_neural<const ENHANCED: bool>(
                     for l in 0..num_lanes {
                         let x0 = bases[l];
                         if ENHANCED && l > 0 {
-                            west[l] = work.ctx.r[x0 - 1];
-                            ww[l] = work.ctx.r[x0 - 2];
-                            www[l] = work.ctx.r[x0 - 3];
+                            west[l] = i32::from(work.ctx.r[x0 - 1]);
+                            ww[l] = i32::from(work.ctx.r[x0 - 2]);
+                            www[l] = i32::from(work.ctx.r[x0 - 3]);
                         } else {
                             let n0 = i32::from(n_row[x0]);
                             west[l] = n0;

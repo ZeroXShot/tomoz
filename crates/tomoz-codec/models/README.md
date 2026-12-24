@@ -1,9 +1,64 @@
-# Built-in models (TZ1)
+# Built-in models
 
-Tomoz ships three predictor profiles (`fast`, `balanced` and `max`), all using
-the standard `TMZ1` v1 container format and registered together in
-`ModelSet::builtin_registry()`, so every decoder since Tomoz 0.3 handles all
-three transparently (Tomoz 0.1 and 0.2 ship only the `balanced` models).
+Tomoz ships two families of models for its predictor profiles (`fast`,
+`balanced` and `max`): TZ2, which codes `TMZ3` containers, and TZ1, which codes
+`TMZ2` and `TMZ1`. All of them are registered in
+`ModelSet::builtin_registry()`, so that a decoder finds those of any container.
+
+## TZ2
+
+| Profile | File | Kind | Identifier | Hidden layers | Size |
+|---|---|---|---|---|---|
+| `fast` | `tz2-fast-2d.tzm` | 2-D: 2-D images and first slice of each tile | `b64510cdb575d165aae6e65898b3098f` | 16 | 7,692 B |
+| `fast` | `tz2-fast-3d.tzm` | 3-D: every other slice | `c3ea6d786bb5a24e3a7ae457e5123693` | 16 | 7,692 B |
+| `balanced` *(default)* | `tz2-2d.tzm` | 2-D | `4594ef98a339a290352afd2391f4cb89` | 48-48 | 15,696 B |
+| `balanced` *(default)* | `tz2-3d.tzm` | 3-D | `b3027f47098888aa9aabcf1fda56ba4b` | 48-48 | 15,696 B |
+| `max` | `tz2-max-2d.tzm` | 2-D | `1816cb12bf9058ceddc0a72ec6b465a8` | 96-96 | 31,060 B |
+| `max` | `tz2-max-3d.tzm` | 3-D | `f2460def0a5014e1d879140a7fea39df` | 96-96 | 31,060 B |
+
+All have 32 inputs, which the output layer also sees, 8 outputs and 16
+directions in which encoders move that layer to suit each tile
+([ADR 0007](../../../docs/decisions/0007-adapted-networks.md)).
+
+They were trained on the same 81 volumes as TZ1:
+
+```sh
+cd lab
+uv run tomoz-lab fetch --manifest manifests/tz1.json --out ../data/tz1 --split train
+
+uv run --extra train tomoz-lab train-tz2 --data ../data/tz1 --out models \
+  --name-prefix tz2-fast --hidden 16 --steps 24000 --quant-steps 8000 --threads 2
+uv run --extra train tomoz-lab train-tz2 --data ../data/tz1 --out models --kinds 3 \
+  --name-prefix tz2 --hidden 48,48 --steps 50000 --quant-steps 14000 \
+  --rounds 64 --crops 60 --crops-2d 160 --threads 2
+uv run --extra train tomoz-lab train-tz2 --data ../data/tz1 --out models --kinds 2 \
+  --name-prefix tz2 --hidden 48,48 --steps 40000 --quant-steps 12000 \
+  --rounds 64 --crops 60 --crops-2d 160 --threads 2
+uv run --extra train tomoz-lab train-tz2 --data ../data/tz1 --out models --kinds 3 \
+  --name-prefix tz2-max --hidden 96,96 --steps 20000 --quant-steps 6000 --threads 2
+uv run --extra train tomoz-lab train-tz2 --data ../data/tz1 --out models --kinds 2 \
+  --name-prefix tz2-max --hidden 96,96 --steps 40000 --quant-steps 12000 \
+  --rounds 64 --crops 60 --crops-2d 160 --threads 2
+```
+
+Validation on held-out crops of those volumes, without adaptation:
+
+| Model | Float | Integer (shipped) |
+|---|---|---|
+| `tz2-fast-3d` | 5.635 bits/sample | 5.632 bits/sample |
+| `tz2-fast-2d` | 5.994 bits/sample | 5.985 bits/sample |
+| `tz2-3d` | 5.443 bits/sample | 5.458 bits/sample |
+| `tz2-2d` | 5.822 bits/sample | 5.828 bits/sample |
+| `tz2-max-3d` | 5.404 bits/sample | 5.416 bits/sample |
+| `tz2-max-2d` | 5.797 bits/sample | 5.819 bits/sample |
+
+The crops are not those of the TZ1 figures below, so the two tables do not
+compare. A longer training of `tz2-max-3d` (50,000 + 14,000 steps) reached 5.415
+but gave larger files on training volumes, so the shorter one ships. The test
+series took no part in any choice. `training-report-tz2.json` has the report of
+each model.
+
+## TZ1
 
 | Profile | File | Kind | Identifier | Network | Size |
 |---|---|---|---|---|---|
@@ -16,12 +71,12 @@ three transparently (Tomoz 0.1 and 0.2 ship only the `balanced` models).
 
 The identifier is the first 16 bytes of the file's SHA-256; containers name
 the models they were coded with, so these files can never change without
-changing the identifiers (a test pins them). Total size of all six built-in
-models combined is 39.2 KiB.
+changing the identifiers (a test pins them). The six TZ1 models take 39.2 KiB
+and the six TZ2 ones 106.3 KiB.
 
-## Provenance
+### Provenance
 
-Every built-in model was trained strictly on the 81-volume training split of
+Every TZ1 model was trained strictly on the 81-volume training split of
 the TZ1 manifest (`lab/manifests/tz1.json`: 17 public TCIA collections under
 CC BY 3.0/4.0; attribution in [NOTICE](../../../NOTICE)), completely disjoint
 from all evaluation cohorts (TCIA test, CHAOS and MosMedData).
@@ -76,8 +131,9 @@ What does not depend on training is checked for every profile: the
 conformance cases (`tests/conformance/cases.json`) pin the containers each
 profile produces on every platform and kernel, the golden vectors
 (`tests/golden/predictions.json`) check the shipped networks against the
-Python reference prediction by prediction, and `eval/tz1/profiles.csv`
-reproduces the test-set results byte for byte.
+Python reference prediction by prediction (`tz2.json` those of TZ2), and
+`eval/tz1/profiles.csv` (`TMZ3`) and `eval/tz1/profiles-v2.csv` (`TMZ2`)
+reproduce the test-set results byte for byte.
 
 PyTorch on CPU is deterministic for a fixed thread count; retraining on
 another machine gives models of equivalent quality but not necessarily the

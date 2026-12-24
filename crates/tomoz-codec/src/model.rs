@@ -1,11 +1,16 @@
-//! Predictor models: the network, the head scale and the entropy coder
-//! priors, in the TZM1 file format.
+//! Predictor models and their file formats.
+//!
+//! * Family TZ1 (files `TZM1`): the network, the head scale and the priors of
+//!   the entropy coder.
+//! * Family TZ2 (files `TZM2`): the network, the scale of each output and the
+//!   directions its output layer may be moved in to suit a tile; its
+//!   containers carry the statistics of the entropy coder.
 
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use tomoz_entropy::PROB_ONE;
-use tomoz_nn::Network;
+use tomoz_nn::{Layer, Network, Shifts};
 
 use crate::Error;
 
@@ -18,15 +23,36 @@ pub const SIGN_CONTEXTS: usize = 68;
 /// Number of contexts of the flat-region flag.
 pub const FLAT_CONTEXTS: usize = 4;
 
-/// Network inputs of the 2-D model.
+/// Network inputs of the 2-D model (TZ1).
 pub const INPUTS_2D: usize = 12;
-/// Network inputs of the 3-D model.
+/// Network inputs of the 3-D model (TZ1).
 pub const INPUTS_3D: usize = 30;
-/// Network outputs of both models.
+/// Network outputs of both models (TZ1).
 pub const OUTPUTS: usize = 6;
 
+/// Network inputs of both models of the family TZ2.
+pub(crate) const TZ2_INPUTS: usize = tomoz_nn::INPUTS;
+/// Network outputs of both models of the family TZ2.
+pub(crate) const TZ2_OUTPUTS: usize = tomoz_nn::OUTPUTS;
+
 const MAGIC: &[u8; 4] = b"TZM1";
+const MAGIC_TZ2: &[u8; 4] = b"TZM2";
 const MAX_NAME: usize = 64;
+/// Most directions a TZ2 model may have.
+const MAX_DIRECTIONS: usize = 31;
+/// Largest magnitude of the biases of a TZ2 model and of what moves them.
+const MAX_BIAS: u32 = 1 << 28;
+
+/// Generation of a model: the neighbours its network sees, what its outputs
+/// mean and the containers it codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    /// Models of `TMZ1` and `TMZ2` containers.
+    Tz1,
+    /// Models of `TMZ3` containers. Their networks also see the prediction
+    /// errors of the neighbours.
+    Tz2,
+}
 
 /// Which neighbourhood a model predicts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +64,7 @@ pub enum ModelKind {
 }
 
 impl ModelKind {
-    /// Number of network inputs.
+    /// Number of network inputs (TZ1).
     #[must_use]
     pub fn inputs(self) -> usize {
         match self {
@@ -51,6 +77,14 @@ impl ModelKind {
         match self {
             Self::TwoD => 2,
             Self::ThreeD => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, Error> {
+        match code {
+            2 => Ok(Self::TwoD),
+            3 => Ok(Self::ThreeD),
+            _ => Err(Error::Model("unknown model kind".into())),
         }
     }
 }
@@ -101,20 +135,118 @@ impl Default for Priors {
     }
 }
 
+/// Directions that the output layer of a TZ2 network may be moved in: the
+/// ones that the layers best for different volumes differ in. An encoder
+/// chooses a point, a coordinate per direction, for every tile. The points of
+/// most volumes have coordinates below 32 in magnitude.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Directions {
+    /// The sums of the moves are divided by two to this power (up to 15).
+    pub shift: u8,
+    /// What a unit of every coordinate adds to the weights, output by output,
+    /// and to the biases.
+    pub moves: Vec<(Vec<i8>, [i32; TZ2_OUTPUTS])>,
+}
+
+impl Directions {
+    /// `layer` moved to `point`: to each weight and bias it adds the products
+    /// of the coordinates and their moves, divided by `2^shift` and rounded.
+    /// Weights stay within `-127..=127`.
+    pub(crate) fn moved(&self, layer: &Layer, point: &[i8]) -> Layer {
+        let mut weights = vec![0i32; layer.weights.len()];
+        let mut bias = [0i64; TZ2_OUTPUTS];
+        for ((of_weights, of_bias), &p) in self.moves.iter().zip(point) {
+            weights.iter_mut().zip(of_weights).for_each(|(sum, &m)| *sum += i32::from(p) * i32::from(m));
+            bias.iter_mut().zip(of_bias).for_each(|(sum, &m)| *sum += i64::from(p) * i64::from(m));
+        }
+        let rounding = (1 << self.shift) >> 1;
+        let mut layer = layer.clone();
+        for (w, sum) in layer.weights.iter_mut().zip(weights) {
+            *w = (i32::from(*w) + ((sum + rounding) >> self.shift)).clamp(-127, 127) as i8;
+        }
+        for (b, sum) in layer.bias.iter_mut().zip(bias) {
+            // Less than 2^28 + 32 · 128 · 2^28 in magnitude before the clamp.
+            let moved = i64::from(*b) + ((sum + i64::from(rounding)) >> self.shift);
+            *b = moved.clamp(-i64::from(MAX_BIAS), i64::from(MAX_BIAS)) as i32;
+        }
+        layer
+    }
+
+    /// Reads the directions of a layer of `weights` weights.
+    fn parse(bytes: &[u8], weights: usize) -> Result<Self, &'static str> {
+        let (&[count, shift], mut rest) = bytes.split_first_chunk::<2>().ok_or("truncated directions")?;
+        let size = weights + 4 * TZ2_OUTPUTS;
+        if usize::from(count) > MAX_DIRECTIONS || shift > 15 {
+            return Err("directions out of range");
+        }
+        if rest.len() != usize::from(count) * size {
+            return Err("wrong length of the directions");
+        }
+        let mut moves = Vec::with_capacity(usize::from(count));
+        while let Some((direction, after)) = rest.split_at_checked(size).filter(|(d, _)| !d.is_empty()) {
+            let (of_weights, of_bias) = direction.split_at(weights);
+            let bias = std::array::from_fn(|k| {
+                let b = &of_bias[4 * k..4 * k + 4];
+                i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            });
+            if bias.iter().any(|b| b.unsigned_abs() > MAX_BIAS) {
+                return Err("move of a bias out of range");
+            }
+            moves.push((of_weights.iter().map(|&b| b.cast_signed()).collect(), bias));
+            rest = after;
+        }
+        Ok(Self { shift, moves })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[self.moves.len() as u8, self.shift]);
+        for (weights, bias) in &self.moves {
+            out.extend(weights.iter().map(|w| w.cast_unsigned()));
+            bias.iter().for_each(|b| out.extend_from_slice(&b.to_le_bytes()));
+        }
+    }
+}
+
+/// How the outputs of the network are read.
+#[derive(Clone, Debug)]
+enum Head {
+    Tz1 { out_shift: u8, priors: Box<Priors> },
+    Tz2 { shifts: Shifts, directions: Arc<Directions> },
+}
+
 /// A validated predictor model.
 #[derive(Clone, Debug)]
 pub struct Model {
     id: ModelId,
     kind: ModelKind,
     name: String,
-    out_shift: u8,
     network: Network,
-    priors: Priors,
+    head: Head,
     bytes: Arc<[u8]>,
 }
 
+/// Name of a model, preceded by its length, and what follows it.
+fn read_name(bytes: &[u8]) -> Result<(String, &[u8]), Error> {
+    let name = |bytes: &[u8]| -> Option<(String, usize)> {
+        let len = usize::from(*bytes.first()?);
+        let name = std::str::from_utf8(bytes.get(1..1 + len)?).ok()?;
+        (len <= MAX_NAME).then(|| (name.to_owned(), 1 + len))
+    };
+    let (name, used) = name(bytes).ok_or_else(|| Error::Model("invalid model name".into()))?;
+    Ok((name, &bytes[used..]))
+}
+
+fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), Error> {
+    if name.len() > MAX_NAME {
+        return Err(Error::Model("model name longer than 64 bytes".into()));
+    }
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    Ok(())
+}
+
 impl Model {
-    /// Builds a model from its parts.
+    /// Builds a TZ1 model from its parts.
     ///
     /// # Errors
     ///
@@ -125,45 +257,73 @@ impl Model {
         Self::from_bytes(&bytes)
     }
 
-    /// Decodes and validates a TZM1 model file.
+    /// Builds a TZ2 model from its parts: a network of 32 inputs and 8
+    /// outputs, the right shift (left if negative, `-15..=24`) that takes
+    /// each output to head units, and the directions its output layer may be
+    /// moved in.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Model`] if the network or the directions have another shape or
+    /// a number is out of range.
+    pub fn new_tz2(
+        kind: ModelKind,
+        name: &str,
+        shifts: [i8; 8],
+        network: &Network,
+        directions: &Directions,
+    ) -> Result<Self, Error> {
+        let mut bytes = MAGIC_TZ2.to_vec();
+        bytes.push(kind.code());
+        bytes.extend(shifts.map(|s| s as u8));
+        write_name(&mut bytes, name)?;
+        bytes.extend_from_slice(&network.to_bytes());
+        directions.write(&mut bytes);
+        Self::from_bytes(&bytes)
+    }
+
+    /// Decodes and validates a model file (`TZM1` or `TZM2`).
     ///
     /// # Errors
     ///
     /// [`Error::Model`] for malformed or inconsistent files.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let bad = |what: &str| Error::Model(what.to_owned());
-        if bytes.len() < 9 || &bytes[..4] != MAGIC {
-            return Err(bad("not a TZM1 model"));
-        }
-        let kind = match bytes[4] {
-            2 => ModelKind::TwoD,
-            3 => ModelKind::ThreeD,
-            _ => return Err(bad("unknown model kind")),
+        let (kind, name, network, head) = match bytes.split_first_chunk::<4>() {
+            Some((MAGIC, rest)) => Self::parse_tz1(rest)?,
+            Some((MAGIC_TZ2, rest)) => Self::parse_tz2(rest)?,
+            _ => return Err(bad("not a Tomoz model")),
         };
-        let out_shift = bytes[5];
+        let digest = Sha256::digest(bytes);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(Self { id: ModelId(id), kind, name, network, head, bytes: bytes.into() })
+    }
+
+    fn parse_tz1(bytes: &[u8]) -> Result<(ModelKind, String, Network, Head), Error> {
+        let bad = |what: &str| Error::Model(what.to_owned());
+        let Some((&[kind, out_shift, f0, f1], rest)) = bytes.split_first_chunk::<4>() else {
+            return Err(bad("truncated model"));
+        };
+        let kind = ModelKind::from_code(kind)?;
         if !(1..=30).contains(&out_shift) {
             return Err(bad("head shift out of range"));
         }
-        if bytes[6] != 0 || bytes[7] != 0 {
+        if f0 != 0 || f1 != 0 {
             return Err(bad("unknown model flags"));
         }
-        let name_len = usize::from(bytes[8]);
-        let name_end = 9 + name_len;
-        if name_len > MAX_NAME || bytes.len() < name_end {
-            return Err(bad("invalid model name"));
-        }
-        let name = std::str::from_utf8(&bytes[9..name_end]).map_err(|_| bad("model name is not UTF-8"))?.to_owned();
-        let (network, used) = Network::from_bytes(&bytes[name_end..]).map_err(|e| Error::Model(e.to_string()))?;
-        if network.inputs() != kind.inputs() || network.outputs() != OUTPUTS {
+        let (name, rest) = read_name(rest)?;
+        let (network, used) = Network::from_bytes(rest).map_err(|e| Error::Model(e.to_string()))?;
+        if network.inputs() != kind.inputs() || network.outputs() != OUTPUTS || network.has_skip() {
             return Err(bad("network shape does not match the model kind"));
         }
-        let mut r = &bytes[name_end + used..];
+        let mut r = &rest[used..];
         let mut next = || -> Result<u16, Error> {
             let (v, rest) = r.split_first_chunk::<2>().ok_or_else(|| bad("truncated priors"))?;
             r = rest;
             Ok(u16::from_le_bytes(*v))
         };
-        let mut priors = Priors::default();
+        let mut priors = Box::<Priors>::default();
         for row in &mut priors.token {
             for v in row.iter_mut() {
                 *v = next()?;
@@ -179,10 +339,26 @@ impl Model {
             return Err(bad("trailing bytes after the priors"));
         }
         validate_priors(&priors).map_err(bad)?;
-        let digest = Sha256::digest(bytes);
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        Ok(Self { id: ModelId(id), kind, name, out_shift, network, priors, bytes: bytes.into() })
+        Ok((kind, name, network, Head::Tz1 { out_shift, priors }))
+    }
+
+    fn parse_tz2(bytes: &[u8]) -> Result<(ModelKind, String, Network, Head), Error> {
+        let bad = |what: &str| Error::Model(what.to_owned());
+        let (&kind, rest) = bytes.split_first().ok_or_else(|| bad("truncated model"))?;
+        let kind = ModelKind::from_code(kind)?;
+        let (shifts, rest) = rest.split_first_chunk::<TZ2_OUTPUTS>().ok_or_else(|| bad("truncated model"))?;
+        let shifts = Shifts::new(shifts.map(|s| s as i8)).ok_or_else(|| bad("output shift out of range"))?;
+        let (name, rest) = read_name(rest)?;
+        let (network, used) = Network::from_bytes(rest).map_err(|e| Error::Model(e.to_string()))?;
+        if network.inputs() != TZ2_INPUTS || network.outputs() != TZ2_OUTPUTS {
+            return Err(bad("network shape does not match the model family"));
+        }
+        let output = &network.layers()[network.layers().len() - 1];
+        if output.bias.iter().any(|b| b.unsigned_abs() > MAX_BIAS) {
+            return Err(bad("bias of the output layer out of range"));
+        }
+        let directions = Arc::new(Directions::parse(&rest[used..], output.weights.len()).map_err(bad)?);
+        Ok((kind, name, network, Head::Tz2 { shifts, directions }))
     }
 
     /// Content identifier.
@@ -203,10 +379,31 @@ impl Model {
         &self.name
     }
 
-    /// Shift that converts network outputs to head units.
+    /// Generation of the model.
+    #[must_use]
+    pub fn family(&self) -> Family {
+        match self.head {
+            Head::Tz1 { .. } => Family::Tz1,
+            Head::Tz2 { .. } => Family::Tz2,
+        }
+    }
+
+    /// Shift that converts the outputs of a TZ1 network to head units. TZ2
+    /// models have one per output; this is 0 for them.
     #[must_use]
     pub fn out_shift(&self) -> u8 {
-        self.out_shift
+        match self.head {
+            Head::Tz1 { out_shift, .. } => out_shift,
+            Head::Tz2 { .. } => 0,
+        }
+    }
+
+    /// Shifts and directions of a TZ2 model.
+    pub(crate) fn tz2_head(&self) -> Option<(&Shifts, &Arc<Directions>)> {
+        match &self.head {
+            Head::Tz1 { .. } => None,
+            Head::Tz2 { shifts, directions } => Some((shifts, directions)),
+        }
     }
 
     /// The network.
@@ -215,10 +412,15 @@ impl Model {
         &self.network
     }
 
-    /// Entropy coder priors.
+    /// Initial state of the adaptive entropy coder of `TMZ1`. TZ2 models do
+    /// not have one; theirs are the uniform defaults.
     #[must_use]
     pub fn priors(&self) -> &Priors {
-        &self.priors
+        static UNIFORM: std::sync::OnceLock<Priors> = std::sync::OnceLock::new();
+        match &self.head {
+            Head::Tz1 { priors, .. } => priors,
+            Head::Tz2 { .. } => UNIFORM.get_or_init(Priors::default),
+        }
     }
 
     /// The model file.
@@ -242,12 +444,9 @@ fn validate_priors(p: &Priors) -> Result<(), &'static str> {
 }
 
 fn encode(kind: ModelKind, name: &str, out_shift: u8, network: &Network, priors: &Priors) -> Result<Vec<u8>, Error> {
-    if name.len() > MAX_NAME {
-        return Err(Error::Model("model name longer than 64 bytes".into()));
-    }
     let mut out = MAGIC.to_vec();
-    out.extend_from_slice(&[kind.code(), out_shift, 0, 0, name.len() as u8]);
-    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&[kind.code(), out_shift, 0, 0]);
+    write_name(&mut out, name)?;
     out.extend_from_slice(&network.to_bytes());
     for v in priors.token.iter().flatten().chain(&priors.sign).chain(&priors.flat) {
         out.extend_from_slice(&v.to_le_bytes());
@@ -257,11 +456,11 @@ fn encode(kind: ModelKind, name: &str, out_shift: u8, network: &Network, priors:
 
 /// Built-in predictor profiles trading speed against compression ratio.
 ///
-/// Every profile writes `TMZ2` (version 2) containers by default since Tomoz
-/// 0.5; the neural profiles (`Fast`, `Balanced`, `Max`) also support legacy
-/// `TMZ1` output when `FormatVersion::V1` is explicitly requested. `Turbo`
-/// uses an analytical 3-D gradient-blended predictor paired with 4-way
-/// interleaved rANS for maximum CPU throughput.
+/// The neural profiles (`Fast`, `Balanced`, `Max`) write `TMZ3` (version 3)
+/// containers by default since Tomoz 0.6, with models of the TZ2 family; with
+/// `FormatVersion::V2` or `FormatVersion::V1` they write what earlier versions
+/// read, with models of the TZ1 family. `Turbo` always writes `TMZ2`: it uses an
+/// analytical 3-D gradient-blended predictor for maximum CPU throughput.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Analytical 3-D gradient-blended predictor + 4-way rANS (`TMZ2`):
@@ -271,8 +470,7 @@ pub enum Profile {
     /// Lightweight neural predictor for high CPU throughput while still
     /// beating JPEG-XL e9 on volumes.
     Fast,
-    /// Default TZ1 predictor (`48×48` MLP), bit-identical to the released
-    /// v0.1/v0.2 models and conformance vectors.
+    /// Default predictor (`48×48` MLP).
     #[default]
     Balanced,
     /// Higher-capacity predictor trained with expanded 2-D sampling and
@@ -349,5 +547,64 @@ impl ModelRegistry for Vec<Model> {
 impl ModelRegistry for ModelSet {
     fn get(&self, id: &ModelId) -> Option<Model> {
         [&self.two_d, &self.three_d].into_iter().find(|m| m.id() == *id).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(directions: &Directions) -> Result<Model, Error> {
+        let network = ModelSet::untrained().three_d.network().clone();
+        Model::new_tz2(ModelKind::ThreeD, "test", [3; 8], &network, directions)
+    }
+
+    fn directions(count: usize) -> Directions {
+        let weights = ModelSet::untrained().three_d.network().layers()[1].weights.len();
+        let moves = |k: usize| ((0..weights).map(|i| (i * 7 + k * 31) as i8).collect(), [k as i32 * 1000 - 9; 8]);
+        Directions { shift: 5, moves: (0..count).map(moves).collect() }
+    }
+
+    #[test]
+    fn directions_are_part_of_the_file() {
+        for count in [0, 1, MAX_DIRECTIONS] {
+            let written = directions(count);
+            let model = model(&written).expect("valid model");
+            assert_eq!(**model.tz2_head().expect("a TZ2 model").1, written);
+            // Every byte counts.
+            for len in 0..model.bytes().len() {
+                assert!(Model::from_bytes(&model.bytes()[..len]).is_err(), "{len} bytes");
+            }
+            assert!(Model::from_bytes(&[model.bytes(), &[0]].concat()).is_err());
+        }
+        assert!(model(&directions(MAX_DIRECTIONS + 1)).is_err());
+        assert!(model(&Directions { shift: 16, ..directions(1) }).is_err());
+        let mut far = directions(2);
+        far.moves[1].1[3] = i32::MIN;
+        assert!(model(&far).is_err());
+    }
+
+    #[test]
+    fn moves_add_up() {
+        let directions = directions(3);
+        let network = ModelSet::untrained().three_d.network().clone();
+        let layer = network.layers()[1].clone();
+        assert_eq!(directions.moved(&layer, &[]), layer);
+        let point = [-128, 127, 3];
+        let moved = directions.moved(&layer, &point);
+        let sum = |of: &dyn Fn(usize) -> i64| -> i64 {
+            let sum: i64 = (0..3).map(|k| i64::from(point[k]) * of(k)).sum();
+            (sum + 16).div_euclid(32)
+        };
+        for (i, (&w, &before)) in moved.weights.iter().zip(&layer.weights).enumerate() {
+            let want = i64::from(before) + sum(&|k| directions.moves[k].0[i].into());
+            assert_eq!(i64::from(w), want.clamp(-127, 127));
+        }
+        assert_eq!(i64::from(moved.bias[5]), i64::from(layer.bias[5]) + sum(&|k| directions.moves[k].1[5].into()));
+        // Not even the furthest points overflow.
+        let mut far = directions;
+        far.moves.iter_mut().for_each(|m| m.1 = [-(MAX_BIAS as i32); 8]);
+        far.shift = 0;
+        assert!(network.with_output(far.moved(&layer, &[-128; 3])).is_ok());
     }
 }

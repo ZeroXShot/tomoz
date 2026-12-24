@@ -3,11 +3,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tomoz_codec::{DecodeOptions, ModelSet, decode, decode_slices, inspect};
+use tomoz_codec::{DecodeOptions, FormatVersion, ModelSet, Profile, decode, decode_slices, inspect};
 
 fuzz_target!(|input: &[u8]| {
     let Some((&flags, rest)) = input.split_first() else { return };
-    let models = ModelSet::builtin();
+    // Bytes 4 and 5 are the version of the container.
+    let version = if rest.get(4) == Some(&3) { FormatVersion::V3 } else { FormatVersion::V2 };
+    let models = ModelSet::for_version(Profile::Balanced, version);
     // Half of the inputs name the built-in models, whatever they named.
     let mut owned = rest.to_vec();
     if flags & 1 == 1 {

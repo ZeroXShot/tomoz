@@ -90,9 +90,10 @@ fn containers_are_identical_everywhere() {
         let version = match case["version"].as_u64().unwrap_or(1) {
             1 => FormatVersion::V1,
             2 => FormatVersion::V2,
+            3 => FormatVersion::V3,
             v => panic!("{name}: unsupported conformance version {v}"),
         };
-        let models = ModelSet::for_profile(profile);
+        let models = ModelSet::for_version(profile, version);
         let volume = phantom(
             n("depth") as usize,
             n("height") as usize,
@@ -145,23 +146,27 @@ fn containers_are_identical_everywhere() {
             failures.push(format!("{name}: container {container_sha} ({} bytes)", bytes.len()));
         }
     }
+    // The models of TMZ1 and TMZ2, and those of TMZ3.
+    let generations = [("profiles", FormatVersion::V2), ("profiles_v3", FormatVersion::V3)];
     if bless {
-        let balanced = ids(&ModelSet::for_profile(Profile::Balanced));
+        let balanced = ids(&ModelSet::for_version(Profile::Balanced, FormatVersion::V2));
         doc["model_2d"] = balanced[0].clone().into();
         doc["model_3d"] = balanced[1].clone().into();
-        for profile in profiles {
-            let [two_d, three_d] = ids(&ModelSet::for_profile(profile));
-            doc["profiles"][profile.as_str()] = serde_json::json!({ "model_2d": two_d, "model_3d": three_d });
+        for (key, version) in generations {
+            for profile in profiles {
+                let [two_d, three_d] = ids(&ModelSet::for_version(profile, version));
+                doc[key][profile.as_str()] = serde_json::json!({ "model_2d": two_d, "model_3d": three_d });
+            }
         }
         std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
         return;
     }
-    for profile in profiles {
-        let pinned = &doc["profiles"][profile.as_str()];
+    for (profile, (key, version)) in profiles.iter().flat_map(|&p| generations.map(|g| (p, g))) {
+        let pinned = &doc[key][profile.as_str()];
         let pinned = [pinned["model_2d"].as_str().unwrap_or(""), pinned["model_3d"].as_str().unwrap_or("")];
-        let builtin = ids(&ModelSet::for_profile(profile));
+        let builtin = ids(&ModelSet::for_version(profile, version));
         if pinned != [builtin[0].as_str(), builtin[1].as_str()] {
-            failures.push(format!("{}: pinned models {pinned:?}, built-in models are {builtin:?}", profile.as_str()));
+            failures.push(format!("{key} {profile}: pinned models {pinned:?}, built-in models are {builtin:?}"));
         }
     }
     assert!(

@@ -347,7 +347,7 @@ fn rgb_dicom_instances_are_coded_with_ycocgr_and_restored_byte_exact() {
     let (bytes, report) = pack_and_restore(&files);
     assert_eq!(report.coded, 5, "all RGB and grayscale DICOM instances should be coded");
     assert!(report.stored.is_empty(), "none should fall back to zstd: {:?}", report.stored);
-    // Archive uses v2 because it holds color instances; 8-bit RGB stacks use TMZ2 YCoCg-R.
+    // Archive uses v2 because it holds color instances; 8-bit RGB stacks use YCoCg-R.
     assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 2);
     let archive = Archive::open(&bytes).unwrap();
     let mut saw_ycocgr = false;
@@ -355,11 +355,11 @@ fn rgb_dicom_instances_are_coded_with_ycocgr_and_restored_byte_exact() {
     for i in 0..archive.stack_count() {
         let h = tomoz_codec::inspect(archive.stack(i)).unwrap();
         if h.channels == 3 && h.bits == 8 {
-            assert_eq!(h.version, 2);
+            assert_eq!(h.version, 3);
             assert_eq!(h.color_transform, tomoz_codec::ColorTransform::YCoCgR);
             saw_ycocgr = true;
         } else if h.channels == 3 && h.bits == 16 {
-            assert_eq!(h.version, 2);
+            assert_eq!(h.version, 3);
             assert_eq!(h.color_transform, tomoz_codec::ColorTransform::None);
             saw_rgb16 = true;
         }
