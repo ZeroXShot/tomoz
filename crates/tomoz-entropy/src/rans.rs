@@ -12,6 +12,7 @@
 //!   `unsafe`, identical bytes on every platform.
 
 use alloc::vec::Vec;
+use core::hint::select_unpredictable;
 
 use crate::range::Error;
 
@@ -257,6 +258,18 @@ impl<const N: usize> RansTable<N> {
     }
 }
 
+/// The state after encoding a symbol in the state `s`, which writes a word
+/// before if there would not be room for the symbol.
+#[inline(always)]
+pub(crate) fn encode_step(mut s: u32, words: &mut Vec<u16>, start: u32, freq: u32) -> u32 {
+    if freq < RANS_PROB_SCALE && s >= freq << (32 - RANS_PROB_BITS) {
+        words.push(s as u16);
+        s >>= 16;
+    }
+    let (q, r) = divmod_freq(s, freq);
+    (q << RANS_PROB_BITS) + start + r
+}
+
 /// Single-lane rANS encoder writing 16-bit words in reverse order.
 ///
 /// Symbols must be pushed in **reverse** of decoding order; [`Self::finish`]
@@ -290,16 +303,7 @@ impl RansEncoder {
     #[inline(always)]
     pub fn put(&mut self, start: u32, freq: u32) {
         debug_assert!((1..=RANS_PROB_SCALE).contains(&freq) && start + freq <= RANS_PROB_SCALE);
-        let mut s = self.state;
-        if freq < RANS_PROB_SCALE {
-            let x_max = freq << (32 - RANS_PROB_BITS);
-            if s >= x_max {
-                self.words.push(s as u16);
-                s >>= 16;
-            }
-        }
-        let (q, r) = divmod_freq(s, freq);
-        self.state = (q << RANS_PROB_BITS) + start + r;
+        self.state = encode_step(self.state, &mut self.words, start, freq);
     }
 
     /// Encodes symbol `sym` using `table`.
@@ -363,11 +367,16 @@ impl RansEncoder {
 
 /// Single-lane rANS decoder reading forward from a buffer written by
 /// [`RansEncoder::finish`]. Never panics on malformed input.
+///
+/// Decoding has no branches that depend on the symbols: whether one needs
+/// another word is close to random, and a decoder that advances in several
+/// lanes would lose the work on all of them with every wrong guess.
 #[derive(Clone, Debug)]
 pub struct RansDecoder<'a> {
     state: u32,
-    input: &'a [u8],
-    pos: usize,
+    words: &'a [[u8; 2]],
+    /// Next word.
+    at: usize,
     missing: usize,
 }
 
@@ -378,62 +387,65 @@ impl<'a> RansDecoder<'a> {
     ///
     /// [`Error::Truncated`] if `input` has fewer than 4 bytes or an odd length.
     pub fn new(input: &'a [u8]) -> Result<Self, Error> {
-        if input.len() < 4 {
+        let Some((state, words)) = input.split_first_chunk::<4>() else {
             return Err(Error::Truncated { missing: 4 - input.len() });
-        }
-        if !input.len().is_multiple_of(2) {
+        };
+        let (words, []) = words.as_chunks::<2>() else {
             return Err(Error::TrailingBytes { unread: 1 });
-        }
-        let state = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+        };
+        let state = u32::from_le_bytes(*state);
         if state < RANS_L {
             return Err(Error::Truncated { missing: 2 });
         }
-        Ok(Self { state, input, pos: 4, missing: 0 })
+        Ok(Self { state, words, at: 0, missing: 0 })
     }
 
     #[cold]
     #[inline(never)]
     fn renorm_eof(&mut self) {
-        self.missing += 2;
-        self.state = (self.state << 16) | 1;
+        if self.state < RANS_L {
+            self.missing += 2;
+            self.state = (self.state << 16) | 1;
+        }
     }
 
     #[inline(always)]
     fn renorm(&mut self) {
-        if self.state < RANS_L {
-            if self.pos + 2 <= self.input.len() {
-                let w = u16::from_le_bytes([self.input[self.pos], self.input[self.pos + 1]]);
-                self.pos += 2;
-                self.state = (self.state << 16) | u32::from(w);
-            } else {
-                self.renorm_eof();
-            }
-        }
+        // Once past the last word most symbols do not need another one.
+        let Some(&word) = self.words.get(self.at) else { return self.renorm_eof() };
+        let low = self.state < RANS_L;
+        let refilled = (self.state << 16) | u32::from(u16::from_le_bytes(word));
+        self.state = select_unpredictable(low, refilled, self.state);
+        self.at += usize::from(low);
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, freq: u32, bias: u32) {
+        self.state = freq * (self.state >> RANS_PROB_BITS) + bias;
+        self.renorm();
     }
 
     /// Decodes one symbol from `table`.
     #[inline(always)]
     pub fn get_symbol<const N: usize>(&mut self, table: &RansTable<N>) -> usize {
-        let s = self.state;
-        let e = table.decode_entry(s & RANS_PROB_MASK);
-        let sym = (e & 0xF) as usize;
-        let bias = (e >> 4) & RANS_PROB_MASK;
-        let freq = e >> 16;
-        self.state = freq * (s >> RANS_PROB_BITS) + bias;
-        self.renorm();
-        sym
+        let e = table.decode_entry(self.state & RANS_PROB_MASK);
+        self.advance(e >> 16, (e >> 4) & RANS_PROB_MASK);
+        (e & 0xF) as usize
     }
 
     /// Decodes one binary decision with `p0` in `1..=RANS_PROB_SCALE - 1`.
     #[inline(always)]
     pub fn get_bit(&mut self, p0: u16) -> bool {
-        let p0 = u32::from(p0);
-        let s = self.state;
-        let slot = s & RANS_PROB_MASK;
+        let (p0, slot) = (u32::from(p0), self.state & RANS_PROB_MASK);
         let bit = slot >= p0;
-        let (freq, bias) = if bit { (RANS_PROB_SCALE - p0, slot - p0) } else { (p0, slot) };
-        self.state = freq * (s >> RANS_PROB_BITS) + bias;
-        self.renorm();
+        let freq = select_unpredictable(bit, RANS_PROB_SCALE - p0, p0);
+        let bias = select_unpredictable(bit, slot.wrapping_sub(p0), slot);
+        self.state = freq * (self.state >> RANS_PROB_BITS) + bias;
+        // Unlike most tokens, flags are so probable that few need a word: a
+        // branch is nearly always right.
+        if self.state < RANS_L {
+            self.renorm();
+        }
         bit
     }
 
@@ -447,8 +459,8 @@ impl<'a> RansDecoder<'a> {
         if self.missing > 0 {
             return Err(Error::Truncated { missing: self.missing });
         }
-        if self.pos < self.input.len() {
-            return Err(Error::TrailingBytes { unread: self.input.len() - self.pos });
+        if self.at < self.words.len() {
+            return Err(Error::TrailingBytes { unread: 2 * (self.words.len() - self.at) });
         }
         if self.state != RANS_L {
             return Err(Error::TrailingBytes { unread: 1 });

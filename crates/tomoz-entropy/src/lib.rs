@@ -10,6 +10,10 @@
 //!   slows down as the model sees more data (as in AV1).
 //! * [`BitModel`]: an adaptive binary model.
 //! * Bypass bits for values that are close to uniform.
+//! * [`RansEncoder`] and [`RansDecoder`], with the static tables of
+//!   [`RansTable`], and [`BitWriter`] and [`BitReader`] for raw bits: several
+//!   times faster. [`InterleavedEncoder`] and [`InterleavedDecoder`] put
+//!   several independent lanes in a single stream.
 //!
 //! All arithmetic is on integers with fully specified rounding, so a stream
 //! encoded on one platform decodes to the same symbols on every other one, and
@@ -23,11 +27,13 @@
 extern crate alloc;
 
 mod bits;
+mod interleaved;
 mod model;
 mod range;
 mod rans;
 
 pub use bits::{BitReader, BitWriter};
+pub use interleaved::{InterleavedDecoder, InterleavedEncoder};
 pub use model::{BitModel, Cdf, MAX_SYMBOLS};
 pub use range::{Decoder, Encoder, Error};
 pub use rans::{RANS_L, RANS_PROB_BITS, RANS_PROB_MASK, RANS_PROB_SCALE, RansDecoder, RansEncoder, RansTable};

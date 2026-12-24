@@ -88,59 +88,29 @@ impl BitWriter {
     }
 }
 
+/// The lowest `n <= 32` bits of `word`.
+#[inline(always)]
+fn lowest(word: u64, n: u32) -> u32 {
+    (word & !(u64::MAX << n)) as u32
+}
+
 /// Reads raw bits written by [`BitWriter`]. Never panics on malformed input;
 /// out-of-bounds reads return zero and are reported by [`BitReader::finish`].
+///
+/// Only the position is kept between reads, so that there is no buffer to
+/// refill now and then, which is hard to foresee.
 #[derive(Clone, Debug)]
 pub struct BitReader<'a> {
-    buf: u64,
-    bits: u32,
     input: &'a [u8],
-    pos: usize,
-    missing: usize,
+    /// Bits read, which may be more than there are.
+    at: u64,
 }
 
 impl<'a> BitReader<'a> {
     /// Creates a reader over `input`.
     #[must_use]
     pub fn new(input: &'a [u8]) -> Self {
-        let mut r = Self { buf: 0, bits: 0, input, pos: 0, missing: 0 };
-        r.refill();
-        r
-    }
-
-    #[inline(always)]
-    fn refill(&mut self) {
-        if self.bits <= 32 {
-            let rem = self.input.len() - self.pos;
-            if rem >= 4 {
-                let word = u32::from_le_bytes([
-                    self.input[self.pos],
-                    self.input[self.pos + 1],
-                    self.input[self.pos + 2],
-                    self.input[self.pos + 3],
-                ]);
-                self.buf |= u64::from(word) << self.bits;
-                self.bits += 32;
-                self.pos += 4;
-            } else {
-                while self.bits <= 56 && self.pos < self.input.len() {
-                    self.buf |= u64::from(self.input[self.pos]) << self.bits;
-                    self.bits += 8;
-                    self.pos += 1;
-                }
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn read_eof(&mut self, n: u32) -> u32 {
-        let short = (n - self.bits).div_ceil(8) as usize;
-        self.missing += short;
-        let v = if n == 32 { self.buf as u32 } else { (self.buf as u32) & ((1u32 << n) - 1) };
-        self.buf = 0;
-        self.bits = 0;
-        v
+        Self { input, at: 0 }
     }
 
     /// Reads `n` bits (`0..=32`) little-endian.
@@ -151,19 +121,46 @@ impl<'a> BitReader<'a> {
     #[inline(always)]
     pub fn read(&mut self, n: u32) -> u32 {
         debug_assert!(n <= 32);
-        if n == 0 {
-            return 0;
-        }
-        if self.bits < n {
-            self.refill();
-            if self.bits < n {
-                return self.read_eof(n);
+        let word = self.peek();
+        self.at += u64::from(n);
+        lowest(word, n)
+    }
+
+    /// Reads one number after the other, of up to 28 bits each.
+    #[inline(always)]
+    pub fn read_each<const N: usize>(&mut self, bits: [u32; N]) -> [u32; N] {
+        debug_assert!(bits.iter().all(|&n| n <= 28));
+        let mut out = [0; N];
+        // Two of them fit in what a single look gives.
+        for (out, bits) in out.chunks_mut(2).zip(bits.chunks(2)) {
+            let word = self.peek();
+            let mut taken = 0;
+            for (out, &n) in out.iter_mut().zip(bits) {
+                *out = lowest(word >> taken, n);
+                taken += n;
             }
+            self.at += u64::from(taken);
         }
-        let v = if n == 32 { self.buf as u32 } else { (self.buf as u32) & ((1u32 << n) - 1) };
-        self.buf >>= n;
-        self.bits -= n;
-        v
+        out
+    }
+
+    /// The next 57 bits, at least.
+    #[inline(always)]
+    fn peek(&self) -> u64 {
+        let word = match self.input.get((self.at / 8) as usize..).and_then(|rest| rest.first_chunk::<8>()) {
+            Some(bytes) => u64::from_le_bytes(*bytes),
+            None => self.last_word(),
+        };
+        word >> (self.at % 8)
+    }
+
+    /// The bytes from the current one on, fewer than eight, followed by
+    /// zeros.
+    #[cold]
+    #[inline(never)]
+    fn last_word(&self) -> u64 {
+        let rest = usize::try_from(self.at / 8).ok().and_then(|at| self.input.get(at..)).unwrap_or_default();
+        rest.iter().rev().fold(0, |word, &b| (word << 8) | u64::from(b))
     }
 
     /// Verifies that the entire byte buffer was consumed (up to 7 zero padding
@@ -174,14 +171,15 @@ impl<'a> BitReader<'a> {
     /// [`Error::Truncated`] if bits were read past the end, or
     /// [`Error::TrailingBytes`] if unread bytes or non-zero padding remain.
     pub fn finish(self) -> Result<(), Error> {
-        if self.missing > 0 {
-            return Err(Error::Truncated { missing: self.missing });
+        let unread = self.input.len() as u64 * 8;
+        let Some(unread) = unread.checked_sub(self.at) else {
+            return Err(Error::Truncated { missing: (self.at - unread).div_ceil(8) as usize });
+        };
+        if unread >= 8 {
+            return Err(Error::TrailingBytes { unread: (unread / 8) as usize });
         }
-        let unread_bytes = (self.input.len() - self.pos) + (self.bits / 8) as usize;
-        if unread_bytes > 0 {
-            return Err(Error::TrailingBytes { unread: unread_bytes });
-        }
-        if self.buf != 0 {
+        // The rest of the last byte is padding.
+        if self.last_word() >> (self.at % 8) != 0 {
             return Err(Error::TrailingBytes { unread: 1 });
         }
         Ok(())
@@ -216,6 +214,27 @@ mod tests {
         let mut r = BitReader::new(&bytes);
         for &(v, n) in &pairs {
             assert_eq!(r.read(n), v, "width {n}");
+        }
+        assert_eq!(r.finish(), Ok(()));
+    }
+
+    #[test]
+    fn numbers_read_together_are_the_same() {
+        let mut w = BitWriter::new();
+        let bits = |i: u32| [i % 29, (i * 7) % 29, 28, (i * i) % 23];
+        let value = |i: u32, n: u32| i.wrapping_mul(0x9E37_79B9) >> 4 & ((1 << n) - 1);
+        for i in 0..200 {
+            bits(i).into_iter().for_each(|n| w.write(value(i, n), n));
+        }
+        let bytes = w.finish();
+        let mut r = BitReader::new(&bytes);
+        for i in 0..200 {
+            let expected = bits(i).map(|n| value(i, n));
+            if i % 3 == 0 {
+                assert_eq!(bits(i).map(|n| r.read(n)), expected);
+            } else {
+                assert_eq!(r.read_each(bits(i)), expected);
+            }
         }
         assert_eq!(r.finish(), Ok(()));
     }
