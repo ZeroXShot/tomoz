@@ -237,10 +237,10 @@ file readable only by the service.
 - A compaction holds the raw objects of one series in memory while it packs
   them; it then frees them and verifies the archive one stack and a few
   objects at a time. Very large series need correspondingly large memory.
-- Since Tomoz 0.5, compaction writes enhanced `TMZ2` containers by default for
-  every profile (`turbo`, `fast`, `balanced`, `max`), which require Tomoz 0.5
-  or later to read. Older `TMZ1` (v0.1–v0.4) and legacy v0.4 `TMZ2` archives
-  stay 100 % readable.
+- Since Tomoz 0.6, compaction writes `TMZ3` containers with the `fast`,
+  `balanced` and `max` profiles, which require Tomoz 0.6 or later to read
+  (`turbo` still writes `TMZ2`, readable since 0.5). Archives of every earlier
+  version stay readable.
 - An archive whose objects are mostly overwritten keeps its file until the
   last of them goes; there is no re-compaction of sparse archives yet.
 - Listing is served from the index and scales with it; the S3 limit of 1000

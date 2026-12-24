@@ -12,3 +12,4 @@ after the fact; a later decision supersedes an earlier one explicitly.
 | [0004](0004-hybrid-coding.md) | Learned mean and scale, adaptive classical entropy coding |
 | [0005](0005-s3-gateway.md) | Integrate through an S3 gateway, not a PACS plugin |
 | [0006](0006-data.md) | Public CC BY data, split by site, pinned by hash |
+| [0007](0007-adapted-networks.md) | Encoders adapt the network to each tile |

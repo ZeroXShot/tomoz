@@ -75,8 +75,8 @@ updated `dataset.json`:
 
 Use `--profile turbo` (200+ MB/s decode for fastest preprocessing),
 `--profile fast`, `--profile max` (minimum archive size), or omit `--profile`
-for the default balanced TZ1 models (all profiles write `TMZ2` by default since
-Tomoz 0.5; pass `--v1` for legacy `TMZ1` containers).
+for the default `balanced` one. Since Tomoz 0.6 `fast`, `balanced` and `max` write
+`TMZ3` containers; pass `--v2` or `--v1` for those that earlier versions read.
 
 ### 3. Preprocess and train normally
 

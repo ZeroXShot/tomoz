@@ -57,7 +57,7 @@ Tomoz is designed around five constraints:
 
 | Crate | Role | Notes |
 |---|---|---|
-| `tomoz-entropy` | 4-way interleaved 10-bit rANS + 64-bit raw bypass (`TMZ2`), and legacy range coder + adaptive models (`TMZ1`) | `no_std`; never panics on malformed input |
+| `tomoz-entropy` | 4-way interleaved 10-bit rANS + 64-bit raw bypass (`TMZ2`, `TMZ3`), and legacy range coder + adaptive models (`TMZ1`) | `no_std`; never panics on malformed input |
 | `tomoz-nn` | Integer MLP runtime: 8-bit weights and activations, 32-bit accumulators | Scalar, NEON (i16 and dot-product), AVX2 and WASM SIMD kernels, all bit-identical; loader proves accumulators cannot overflow |
 | `tomoz-codec` | The volume codec and `.tmz` container | Tiles coded in parallel (rayon); value mapping and histogram packing; model registry by content hash |
 | `tomoz-dicom` | Minimal, robust DICOM Part 10 parser and native pixel layouts | Explicit/implicit VR, big endian, undefined lengths, sequences; keeps exact byte offsets |
@@ -87,8 +87,11 @@ order:
    *shape* of the signal, independent of its absolute intensity and
    contrast. (Feeding absolute intensities made the models overfit to
    scanners; see [ADR 0003](decisions/0003-relative-inputs.md).)
-2. **Network (or analytical `turbo`).** A 12-input (first slice of a tile) or
-   30-input (other slices) integer MLP outputs six numbers. Four built-in
+   Since `TMZ3` the network also sees the errors of the predictions above and
+   in the previous slice, in the same units: they tell where it is failing.
+2. **Network (or analytical `turbo`).** A 32-input integer MLP (one for the
+   first slice of a tile, another one for the rest) outputs eight numbers; those
+   of `TMZ1` and `TMZ2` have 12 or 30 inputs and six outputs. Four built-in
    profiles span interactive viewing to archival density: `turbo` (analytical
    3-D gradient-blended predictor, no neural weights), `fast` (16 hidden units,
    single layer), `balanced` (default, 48×48) and `max` (96×96, trained with
@@ -99,15 +102,20 @@ order:
    units; two outputs give the log-scale of the residual distribution. The
    left neighbours are not network inputs: they are the most informative
    context, and keeping them in an exact linear head lets the network be
-   computed for a whole row at once, before the row is coded.
+   computed for a whole row at once, before the row is coded. In `TMZ3` the
+   head also uses the error of the left neighbour.
 4. **Flat regions.** Where the neighbourhood is constant (air, padding,
    background), a single binary flag says "same as the left neighbour".
-5. **Residual coding.** Since Tomoz 0.5, all profiles write `TMZ2` by default:
-   rows of width ≥ 16 split into 4 column strips coded in lockstep with 4-way
+5. **Residual coding.** In `TMZ2` and `TMZ3`, rows of width ≥ 16 split into 4 column strips coded in lockstep with 4-way
    interleaved static-histogram 10-bit rANS + 64-bit raw bypass bits, ZigZag
    sign folding for sub-pixel neural skew, and optional reversible `YCoCg-R`
-   lifting for lossless 1–15-bit RGB. Legacy `TMZ1` (`--v1`) remains 100 %
-   supported for bit-exact v0.1–v0.4 compatibility.
+   lifting for lossless 1–15-bit RGB. `TMZ3` has more contexts, merged per block
+   as far as that saves bits, and a flag for zeros. `TMZ2` (`--v2`) and `TMZ1`
+   (`--v1`) can still be written, bit for bit as before.
+6. **Adaptation (`TMZ3`).** Before coding a tile, the encoder moves the output
+   layer of the network in 16 learned directions to where a sample of the tile
+   takes the fewest bits, and stores the coordinates. Decoders move it once per
+   tile (see [ADR 0007](decisions/0007-adapted-networks.md)).
 
 Every step is integer arithmetic with fully specified rounding. The Python
 training code in `lab/` implements the same integer computation, and golden

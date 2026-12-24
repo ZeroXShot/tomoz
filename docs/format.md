@@ -4,7 +4,7 @@ This document specifies the three file formats of Tomoz precisely enough to
 write an independent decoder:
 
 1. the volume container (`.tmz`, magic `0x89 'T' 'M' 'Z'`);
-2. the model file (`.tzm`, magic `TZM1`);
+2. the model file (`.tzm`, magic `TZM1` or `TZM2`);
 3. the DICOM archive (`.tmzd`, magic `0x89 'T' 'Z' 'D'`).
 
 The reference implementation is the Rust code cited in each section; where
@@ -32,16 +32,17 @@ after row.
 ```text
 offset  size  field
      0     4  magic: 0x89 'T' 'M' 'Z'
-     4     2  format version (1 = TMZ1, 2 = TMZ2)
+     4     2  format version (1 = TMZ1, 2 = TMZ2, 3 = TMZ3)
      6     2  flags: bit 0 histogram packing (plane 0), bit 1 application metadata
      8     4  depth
     12     4  height
     16     4  width
     20     1  bits per sample (1..=16)
     21     1  signed (0 or 1; must be 0 for RGB)
-    22     1  v1: reserved (0); v2: channels (1 = grayscale, 3 = RGB)
+    22     1  v1: reserved (0); v2, v3: channels (1 = grayscale, 3 = RGB)
     23     1  v1: reserved (0); v2: coding_mode (bit 0: 0=neural, 1=turbo;
-              bit 1: 0=none, 1=YCoCg-R; bit 2: 0=v0.4 legacy, 1=v0.5 enhanced)
+              bit 1: 0=none, 1=YCoCg-R; bit 2: 0=v0.4 legacy, 1=v0.5 enhanced);
+              v3: only bit 1 may be set
     24     4  offset (i32): the sample value of mapped value 0 (plane 0)
     28     4  max_mapped (i32): the largest mapped value (plane 0)
     32     2  slab: slices per tile (> 0)
@@ -53,7 +54,7 @@ offset  size  field
     76    32  SHA-256 of the samples, each as a 16-bit little-endian integer
    108     4  length p of the plane-0 packing table (0 unless flag bit 0)
    112     p  plane-0 packing table (§1.3)
-     .     .  (v2 with channels == 3 only) for planes 1 and 2:
+     .     .  (v2 and v3 with channels == 3 only) for planes 1 and 2:
               offset (i32), max_mapped (i32), packing_len (u32), packing table
      .     4  length m of the application metadata (0 unless flag bit 1)
      .     m  application metadata (opaque; at most 16 MiB)
@@ -225,7 +226,8 @@ Source: [`tile_v2.rs`](../crates/tomoz-codec/src/tile_v2.rs),
 [`rans.rs`](../crates/tomoz-entropy/src/rans.rs),
 [`bits.rs`](../crates/tomoz-entropy/src/bits.rs).
 
-`TMZ2` (`version = 2`, the default container format since Tomoz 0.5) keeps the
+`TMZ2` (`version = 2`, the default container format of Tomoz 0.5 and still that
+of the Turbo profile) keeps the
 same tile-indexed container structure, CRC-32C per tile, SHA-256 over the 16-bit
 LE samples and deterministic integer arithmetic as `TMZ1`, while replacing the
 serial per-symbol adaptive range coder with a block-based **4-way interleaved
@@ -274,9 +276,140 @@ v0.5 `TMZ2` (`coding_mode` bit 2 = `1`) transparently.
   - For 16-bit unsigned RGB (`coding_mode` bit 1 = `0`), `Co`/`Cg` would need
     17 bits, so `R`, `G` and `B` are coded directly as three unsigned planes.
 
+### 1.8 Container v3 (`TMZ3`): errors as context and networks adapted to each tile
+
+Source: [`v3/`](../crates/tomoz-codec/src/v3/),
+[`inputs.rs`](../crates/tomoz-nn/src/inputs.rs),
+[`head.rs`](../crates/tomoz-nn/src/head.rs),
+[`interleaved.rs`](../crates/tomoz-entropy/src/interleaved.rs). The same
+definition in Python is
+[`tz2/context.py`](../lab/src/tomoz_lab/tz2/context.py).
+
+`TMZ3` (`version = 3`, the default of the `fast`, `balanced` and `max` profiles
+since Tomoz 0.6) keeps the header, the tiles, the value mapping, the checksums
+and the RGB planes of `TMZ2`. Its models are of the TZ2 family (§2.3).
+`M = max_mapped` as before, and shifts of negative numbers round down.
+
+**Tile.**
+
+```text
+2      first sample of the tile, t0
+2      slices per block (> 0)
+1      zero_from: least log-scale (1/8 octaves) with a zero flag
+1+n    point of the 2-D model: number of coordinates n, coordinates (i8)
+1+n    point of the 3-D model
+…      blocks, one after the other, until the last slice of the tile
+```
+
+Before anything is decoded, the output layer of each network is moved to its
+point (§2.3); coordinates that are not given are zero, and more of them than the
+model has directions is an error. The first slice uses the 2-D model and the
+others the 3-D one.
+
+**Row context.** Padding, `r`, `act`, `a4` and the flat value are those of
+§1.4. `lg(x) = 8·e + (((x << 3) >> e) & 7)`, with `e` the position of the
+leading one of `x`. Every sample also leaves an *error* `E` in quarters of a
+unit; errors outside the tile are 0. With `inv = floor(2^22 / a4)`,
+`exponent = max(bit_length(inv) − 14, 0)` and `mantissa = inv >> exponent`, a
+difference `d` becomes the input
+
+```text
+d' = sat16(sat16(d) << exponent)
+m  = (d' · mantissa + 2^14) >> 15
+q  = (sat8(m) + sat8(m >> 4) + 1) >> 1
+```
+
+where `sat8` and `sat16` saturate to signed 8 and 16 bits. The 32 inputs are, in
+order:
+
+| | 2-D model | 3-D model |
+|---|---|---|
+| `v − r` in the current slice | rows −1, −2, −3, each at columns −3..=3 | (−1,0) (−2,0) (−1,−1) (−1,1) (−2,−1) (−2,1) (−1,−2) (−1,2) (−1,3) (−1,−3) (−3,0) |
+| `v − r` in the previous slice | – | (0,0) (0,−1) (0,1) (−1,0) (1,0) (−1,−1) (−1,1) (1,−1) (1,1) (0,2) (0,−2) |
+| `v − r` two slices back | – | (0,0) |
+| activity, as it is | `lg(a4) − 16` | `lg(a4) − 16` |
+| `E` in the current slice | (−1,0) (−1,1) (−1,−1) (−2,0) (−1,2) (−1,−2) (−2,1) (−2,−1) (−3,0) (−1,3) | (−1,0) (−1,1) (−1,−1) (−2,0) |
+| `E` in the previous slice | – | (0,0) (0,1) (1,0) (0,−1) |
+
+**Strips.** Tiles at least 16 samples wide have 4 strips of `width / 4` columns;
+the last one also takes the columns left over. Narrower ones have a single
+strip. In each row the first samples of all strips are coded, then the second
+ones and so on; the columns left over come last. `W`, `WW` and `WWW` are the
+samples to the left within the strip and `E_W` the error of the first one. At the
+start of a strip they are the values of `r` in those columns (`N` for the first
+strip), and the error is 0.
+
+**Prediction.** The network gives eight accumulators; each is shifted by its
+output shift `s` (`(acc + 2^(s−1)) >> s`, or `acc << −s` if `s ≤ 0`) and saturated
+to 16 bits, which gives `c0..c7`. Sums wrap around in 32 bits:
+
+```text
+mu16       = clamp((2^13·r + 256 + a4·c0 + (W−r)·c1 + (WW−r)·c2 + (WWW−r)·c3 + E_W·c4) >> 9, 0, 16·M)
+near       = lg(a4 + 4·|W − r|) − lg(a4)
+wrong      = lg(a4 + 4·|E_W|) − lg(a4)
+log_scale8 = clamp((((lg(a4) − 16) << 12) + 16·c5 + c6·near + c7·wrong + 2048) >> 12, −16, 119)
+```
+
+**Coding a sample.** In this order, each step for all strips before the next:
+
+1. *Flat flag*, if the flat value equals `W` (and `WW = W` in the 2-D model).
+   Its context is `2·is_3d + previous_was_flat`. If the sample equals `W` nothing
+   else is coded, and its error is 0.
+2. *Zero flag*, if `log_scale8 ≥ zero_from` and at least one of `W`, `N`, `NW`,
+   `NE` and (3-D) `P` is 0. With `z` the number of them that are and
+   `o = clamp((lg(mu16 | 1) >> 3) − clamp(log_scale8 >> 3, 0, 14) − 1, 0, 5)`,
+   its context is `6·o + z − 1`. If the sample is 0 nothing else is coded, and its
+   error is 0.
+3. *Number*. Possible samples run from `low` (1 if the sample had a zero flag, else
+   0) to `M`. With `f = mu16 >> 4` and `up = (mu16 >> 3) & 1`, they are numbered
+   by distance from the mean: `f + 1, f, f + 2, f − 1, …` if `up`, else
+   `f, f + 1, f − 1, f + 2, …`; once one side is exhausted, those of the other
+   follow in order. The number `u` is coded as below, and the error of the
+   sample is `clamp(4·x − ((mu16 + 2) >> 2), −32767, 32767)`.
+
+With `l = log_scale8` and `a = (mu16 & 15) >> 1`, the context of a number is
+`4·((l + 16) >> 1) + min(a, 7 − a)` and `k = 0` if `l < 8`; otherwise it is
+`40 + l` and `k = min(l >> 3, 14)`. The token of `u >> k` is the last one whose
+first value is not above it:
+
+| token | 0..=10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|
+| first value | itself | 11 | 13 | 17 | 25 | 41 |
+| extra bits | 0 | 1 | 2 | 3 | 4 | escape |
+
+`u − (first << k)` follows as `extra + k` raw bits. After an escape come
+`n = floor(log2((u >> k) − 40))` as 4 raw bits and `u − ((2^n + 40) << k)` as
+`n + k` raw bits.
+
+**Block.** A block holds the number of slices given in the tile header, or those
+that are left:
+
+```text
+1      flags: bit 0 there are flat probabilities, bit 1 zero probabilities
+…      flat probabilities if bit 0: 4 bits (1 byte) tell which contexts have
+       one, then each (u16, 1..=1023), out of 1024, of the flag coding the sample
+…      zero probabilities if bit 1: likewise with 35 bits (5 bytes)
+20     one bit per number context (160): whether a table starts there; contexts
+       without one share that of the context before them. At most 63 tables
+…      tables: u16 mask of the tokens present, then the frequency of all of
+       them but the last: 1 byte if below 128, else 0x80 | (f & 127), f >> 7
+4      length of the coded symbols
+4      length of the raw bits
+…      symbols: 4 states (u32), then 16-bit words
+…      raw bits, from the least significant one of each byte on
+```
+
+Frequencies add up to 1024. Strip `i` decodes its symbols with state `i`, and all
+states take their words from the same stream, in the order in which their symbols
+are coded: with `slot = state & 1023`, the symbol whose range `[start, start +
+freq)` has the slot is decoded, `state = freq · (state >> 10) + slot − start` and,
+if that is below `2^16`, `state = (state << 16) | next word`. States end at `2^16`.
+A decoder must reject samples beyond `M`, streams that do not end exactly there and
+bytes after the last block.
+
 ---
 
-## 2. Model file (`.tzm`, TZM1)
+## 2. Model file (`.tzm`, TZM1 and TZM2)
 
 Source: [`model.rs`](../crates/tomoz-codec/src/model.rs),
 [`tomoz-nn`](../crates/tomoz-nn/src/lib.rs).
@@ -325,6 +458,26 @@ can exceed 2³⁰ in magnitude for any input: for every output,
 This is what makes every SIMD kernel compute exactly the scalar result, and
 leaves room for the rounding term.
 
+### 2.3 TZM2: models of `TMZ3` containers
+
+```text
+4      magic "TZM2"
+1      kind: 2 (2-D model) or 3 (3-D model)
+8      shift of every output (i8)
+1      length n of the name (≤ 64)
+n      name (UTF-8)
+…      network (§2.2), with 32 inputs and 8 outputs
+1      number of directions D (≤ 31)
+1      shift t of the moves (≤ 15)
+D ×    weights (i8, row-major by output), then 8 biases (i32)
+```
+
+The output layer of the network sees the last hidden activations followed by the
+32 inputs, and takes as many inputs as both have. Moving it to the point `p` adds
+`(Σ_i p_i · move_i + (2^t >> 1)) >> t` to every weight, which is then clamped to
+−127..=127, and to every bias, clamped to ±2^28. The limits of §2.2 hold for any
+point.
+
 ---
 
 ## 3. DICOM archive (`.tmzd`)
@@ -337,8 +490,8 @@ native, uncompressed 8- or 16-bit grayscale pixel data or unsigned 3-sample
 (same series, rows, columns, samples per pixel, bits stored, signedness,
 orientation; each multi-frame instance on its own) ordered by position along
 the slice normal, then instance number, then SOP Instance UID. Each stack is a
-volume container (§1; grayscale stacks use the configured container version and
-RGB stacks use `TMZ2` with `YCoCg-R` for ≤ 15-bit or direct planes for 16-bit).
+volume container (§1) of the configured version, but for RGB stacks at least
+`TMZ2`, with `YCoCg-R` for ≤ 15-bit or direct planes for 16-bit.
 Stacks whose spatial coherence is not established (some instance without a
 position) are coded with one tile per slice, so no image is predicted from
 another. Everything else is kept verbatim.
