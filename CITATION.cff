@@ -8,8 +8,8 @@ authors:
     orcid: "https://orcid.org/0009-0008-3352-8844"
 repository-code: "https://github.com/ZeroXShot/tomoz"
 license: Apache-2.0
-version: "0.3.5"
-date-released: "2026-12-14"
+version: "0.6.0"
+date-released: "2026-12-24"
 abstract: >-
   Tomoz is a lossless codec for medical image volumes (CT, MR, PET and
   projection images) based on TZ1, a small integer neural context model with

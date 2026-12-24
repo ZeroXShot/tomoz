@@ -1476,7 +1476,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tomoz-archive"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crc32c",
  "proptest",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-codec"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crc32c",
  "criterion",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-dicom"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proptest",
  "thiserror",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-entropy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-gateway"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-nn"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-python"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "numpy",
  "pyo3",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "tomoz-wasm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "tomoz-codec",
  "tomoz-dicom",

@@ -7,6 +7,8 @@ model formats are versioned separately (see [docs/format.md](docs/format.md)).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 
 - **`TMZ3` containers and the TZ2 family of models**, the default of the `fast`,
